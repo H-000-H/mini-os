@@ -428,9 +428,7 @@ MINI_OS_NO_RETURN void mini_os_thread_exit(void* retval)
     mini_os_irq_t irq;
 
     if (thread == MINI_OS_NULL)
-        while (1)
-        {
-        } /* fatal: exit called outside a thread */
+        while (1); /* fatal: exit called outside a thread */
 
     /* user cleanup: thread context, exactly once (also on an explicit exit) */
     cleanup = thread->thread_cleanup;
