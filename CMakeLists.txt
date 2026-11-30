@@ -37,30 +37,30 @@ if(NOT DEFINED MINI_TREE_CONFIG)
 endif()
 set(MINI_OS_BUILD_EVENT ON)
 if(EXISTS "${MINI_TREE_CONFIG}")
-    # CONFIG_OSAL_EVENT is the fallback trigger: OSAL_EVENT selects MINI_OS_EVENT,
-    # and the top-level CMakeLists runs genconfig.py at configure time, writing the
-    # evaluated Kconfig result (including select-derived symbols) back to .config,
-    # so on the normal path CONFIG_MINI_OS_EVENT=y is already present. Accepting
-    # CONFIG_OSAL_EVENT as well only covers two cases that bypass that write-back:
-    # building lib/mini-os standalone with cmake (no top-level CMakeLists, hence no
-    # configure-time write-back), and a hand-edited .config that has not been
-    # reconfigured yet. If this check is missed, src/event.c is not compiled in
-    # while osal_mini_os.c already calls mini_os_event_*, which only surfaces as an
-    # undefined symbol at ELF link time, not when building the static library.
-    file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_event REGEX "^(CONFIG_MINI_OS_EVENT|CONFIG_OSAL_EVENT)=y$")
+    # The event-group switch honours CONFIG_MINI_OS_EVENT only: Kconfig defaults it to
+    # off and no symbol selects it (event groups are not part of the unified backend
+    # interface; enable it manually when needed). The top-level CMakeLists runs
+    # genconfig.py at configure time and writes the evaluated Kconfig result back to
+    # .config, so the value read here is the effective one. If this check is missed,
+    # src/event.c is not compiled in and a direct mini_os_event_* call only surfaces
+    # as an undefined symbol at ELF link time, not when building the static library.
+    file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_event REGEX "^CONFIG_MINI_OS_EVENT=y$")
     if(NOT _mini_os_event)
         set(MINI_OS_BUILD_EVENT OFF)
     endif()
 endif()
 if(MINI_OS_BUILD_EVENT)
     list(APPEND MINI_OS_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/event.c)
-    message(STATUS "mini-os: event group ON (CONFIG_MINI_OS_EVENT / CONFIG_OSAL_EVENT)")
+    message(STATUS "mini-os: event group ON (CONFIG_MINI_OS_EVENT)")
 else()
     message(STATUS "mini-os: event group OFF (src/event.c not compiled)")
 endif()
 
 set(MINI_OS_BUILD_TIMER ON)
 if(EXISTS "${MINI_TREE_CONFIG}")
+    # The software-timer switch defaults to off; enable it manually
+    # (CONFIG_MINI_OS_TIMER=y). When off, src/timer.c is not compiled in and
+    # SysTick never calls mini_os_timer_tick().
     file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_timer REGEX "^CONFIG_MINI_OS_TIMER=y$")
     if(NOT _mini_os_timer)
         set(MINI_OS_BUILD_TIMER OFF)
@@ -71,6 +71,22 @@ if(MINI_OS_BUILD_TIMER)
     message(STATUS "mini-os: software timer ON (CONFIG_MINI_OS_TIMER)")
 else()
     message(STATUS "mini-os: software timer OFF (src/timer.c not compiled)")
+endif()
+
+set(MINI_OS_BUILD_NOTIFY OFF)
+if(EXISTS "${MINI_TREE_CONFIG}")
+    # Reserved task-notification switch (CONFIG_MINI_OS_NOTIFY, default off).
+    # Automatically pulls in src/notify.c once implemented.
+    file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_notify REGEX "^CONFIG_MINI_OS_NOTIFY=y$")
+    if(_mini_os_notify)
+        set(MINI_OS_BUILD_NOTIFY ON)
+    endif()
+endif()
+if(MINI_OS_BUILD_NOTIFY)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/notify.c")
+        list(APPEND MINI_OS_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/notify.c)
+    endif()
+    message(STATUS "mini-os: task notify ON (CONFIG_MINI_OS_NOTIFY)")
 endif()
 
 add_library(${CMAKE_PROJECT_NAME}
