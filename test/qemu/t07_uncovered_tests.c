@@ -13,15 +13,14 @@ void t07_run(void)
         CHECK("binary sem create", b != NULL);
         if (b != NULL)
         {
-            /* 注意: mini-os 的 binary sem 创建即 count=1（可用），
-             * FreeRTOS 的 xSemaphoreCreateBinary 是空的 —— 语义不同 */
-            CHECK("binary sem created available (count=1)",
-                  mini_os_semaphore_take(b, 10U) == 0);
-            CHECK("binary sem take again -> timeout",
+            /* 二值信号量初始为空 (count=0)，对齐其他 RTOS 语义 */
+            CHECK("binary sem created empty -> timeout",
                   mini_os_semaphore_take(b, 10U) == MINI_OS_ERR_TIMEOUT);
             CHECK("binary sem give", mini_os_semaphore_give(b) == 0);
             CHECK("binary sem over-give rejected",
                   mini_os_semaphore_give(b) != 0);
+            CHECK("binary sem take after give",
+                  mini_os_semaphore_take(b, 10U) == 0);
             (void)mini_os_semaphore_delete(b);
         }
     }

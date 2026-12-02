@@ -86,7 +86,7 @@ mini_os_semaphore_t* mini_os_binary_semaphore_create(const char* name)
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_NULL;
-    if (mini_os_semaphore_init(semaphore, 1u, 1u, MINI_OS_TRUE, name) != MINI_OS_OK)
+    if (mini_os_semaphore_init(semaphore, 1u, 0u, MINI_OS_TRUE, name) != MINI_OS_OK)
     {
         (void)mini_os_free(semaphore);
         return MINI_OS_NULL;
@@ -107,7 +107,7 @@ mini_os_semaphore_t* mini_os_binary_semaphore_create_static(const char* name, mi
 {
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_NULL;
-    if (mini_os_semaphore_init(semaphore, 1u, 1u, MINI_OS_FALSE, name) != MINI_OS_OK)
+    if (mini_os_semaphore_init(semaphore, 1u, 0u, MINI_OS_FALSE, name) != MINI_OS_OK)
         return MINI_OS_NULL;
     return semaphore;
 }

@@ -152,13 +152,11 @@ pendsv_handler:
 #else
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     ldmia   r0!, {r3}               @ r3 = saved FP flag
-#endif
-    ldmia   r0!, {r4-r11}
-#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     cmp     r3, #0
     it      ne
     vldmiane r0!, {s16-s31}
 #endif
+    ldmia   r0!, {r4-r11}
 #endif
     msr     psp, r0
     isb
@@ -201,13 +199,11 @@ mini_os_start_first_thread:
 #else
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     ldmia   r0!, {r3}               @ Initial FP flag is 0
-#endif
-    ldmia   r0!, {r4-r11}
-#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     cmp     r3, #0
     it      ne
     vldmiane r0!, {s16-s31}
 #endif
+    ldmia   r0!, {r4-r11}
 #endif
     msr     psp, r0
     isb
@@ -406,9 +402,9 @@ mini_os_icache_invalidate_by_addr:
 .Licache_noop:
     bx      lr
 
-@ Iterate all L1 D-cache sets/ways and write set/way command to register in r3 (DCISW or DCCISW).
-@ Caller saves {r4-r6, lr}.
-.Ldcache_maint_all:
+@ Iterate all L1 D-cache sets/ways and write set/way command to register in \reg (DCISW or DCCISW).
+@ Uses only caller-saved r0-r3 and r12 (stackless, LR untouched: safe across DCISW/DCCISW).
+.macro dcache_maint_all reg
     ldr     r0, =SCB_CSSELR
     movs    r1, #0
     str     r1, [r0]                @ Select L1 D-cache
@@ -417,56 +413,54 @@ mini_os_icache_invalidate_by_addr:
     ldr     r0, [r0]
     ubfx    r1, r0, #13, #15        @ NumSets - 1
     ubfx    r2, r0, #3, #10         @ Associativity (ways - 1)
-.Lmaint_sets:
-    mov     r4, r2
-.Lmaint_ways:
-    lsl     r5, r1, #5              @ Set[18:5]
-    lsl     r6, r4, #30             @ Way[31:30]
-    orr     r5, r5, r6
-    str     r5, [r3]
-    subs    r4, r4, #1
-    bpl     .Lmaint_ways
+1:
+    mov     r0, r2
+2:
+    lsl     r12, r1, #5             @ Set[13:5]
+    orr     r12, r12, r0, lsl #30   @ Way[31:30] | Set[13:5]
+    str     r12, [\reg]
+    subs    r0, r0, #1
+    bpl     2b
     subs    r1, r1, #1
-    bpl     .Lmaint_sets
+    bpl     1b
     dsb
-    bx      lr
+.endm
 
     .global mini_os_dcache_enable
     .thumb_func
     .type mini_os_dcache_enable, %function
 mini_os_dcache_enable:
-    push    {r4-r6, lr}
+    ldr     r0, =SCB_CCR
+    ldr     r1, [r0]
+    tst     r1, #(1 << 16)          @ Already enabled: skip DCISW so live dirty lines are kept
+    bne     .Ldcache_en_done
     dsb
     isb
     ldr     r3, =SCB_DCISW
-    bl      .Ldcache_maint_all      @ Invalidate all lines before enabling
+    dcache_maint_all r3             @ Invalidate all lines before enabling
     ldr     r0, =SCB_CCR
     ldr     r1, [r0]
-    movs    r2, #1
-    lsl     r2, r2, #16             @ CCR.DC (bit 16)
-    orr     r1, r1, r2
+    orr     r1, r1, #(1 << 16)      @ CCR.DC (bit 16)
     str     r1, [r0]
     dsb
     isb
-    pop     {r4-r6, pc}
+.Ldcache_en_done:
+    bx      lr
 
     .global mini_os_dcache_disable
     .thumb_func
     .type mini_os_dcache_disable, %function
 mini_os_dcache_disable:
-    push    {r4-r6, lr}
     dsb
     ldr     r0, =SCB_CCR
     ldr     r1, [r0]
-    movs    r2, #1
-    lsl     r2, r2, #16             @ CCR.DC (bit 16)
-    bics    r1, r1, r2
+    bic     r1, r1, #(1 << 16)      @ CCR.DC (bit 16)
     str     r1, [r0]
     dsb
     ldr     r3, =SCB_DCCISW
-    bl      .Ldcache_maint_all      @ Clean + invalidate dirty lines after disabling
+    dcache_maint_all r3             @ Clean + invalidate dirty lines after disabling
     isb
-    pop     {r4-r6, pc}
+    bx      lr
 
     .global mini_os_dcache_ops
     .thumb_func

@@ -65,14 +65,14 @@ mini_os_semaphore_t* mini_os_semaphore_create(const char* name, mini_os_uint16_t
 mini_os_semaphore_t* mini_os_semaphore_create_static(const char* name, mini_os_uint16_t max_count, mini_os_uint16_t count, mini_os_semaphore_t* semaphore);
 
 /**
- * @brief Allocate a binary semaphore initialized to available (count = 1, max_count = 1).
+ * @brief Allocate a binary semaphore initialized to empty (count = 0, max_count = 1).
  * @param[in] name Object name (MINI_OS_NULL for unnamed).
  * @return Semaphore handle, or MINI_OS_NULL on allocation failure.
  */
 mini_os_semaphore_t* mini_os_binary_semaphore_create(const char* name);
 
 /**
- * @brief Initialize a binary semaphore (count = 1, max_count = 1) over caller-provided storage.
+ * @brief Initialize a binary semaphore (count = 0, max_count = 1) over caller-provided storage.
  * @param[in] name Object name (MINI_OS_NULL for unnamed).
  * @param[out] semaphore Caller-provided descriptor storage.
  * @return @p semaphore on success, or MINI_OS_NULL if NULL.
