@@ -1,7 +1,7 @@
 # mini-os kernel tests
 
 内核测试，**不依赖 mini-tree、不依赖厂商 SDK、不依赖 F103**。裸机固件跑在 QEMU 的
-`mps2-an500`（Cortex-M7，CMSDK 外设）上，共 **286 项**，按阶段分文件。
+`mps2-an500`（Cortex-M7，CMSDK 外设）上，共 **390 项**，按阶段分文件。
 
 ## 跑
 
@@ -44,6 +44,7 @@
 | `t11_abuse_boundary_tests.c` | 滥用：信号量超发、乱解锁、大规模创建删除、事件/定时器高频 |
 | `t12_remaining_tests.c` | 优先级抢占、SOFT 定时器、delete 语义、cleanup |
 | `t13_deadline_and_wrap_tests.c` | DEADLINE 实调度（throttle/miss/finish）、tick 回绕 |
+| `t14_event_bitmap_tests.c` | 统一位图事件对象：生命周期、触发/注册双位图、快照消费、多等待者 mask、超时、ISR、kill、WHOLE、`get`/`clear`、auto-clear 开关、give/take 别名 |
 
 ## 三个必须知道的前提
 

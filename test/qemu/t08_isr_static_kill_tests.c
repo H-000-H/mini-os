@@ -12,7 +12,7 @@ void t08_run(void)
 
         g_i_sem = mini_os_semaphore_create("isem", 4U, 0U);
         g_i_q   = mini_os_queue_create("iq", sizeof(uint32_t), 4U);
-        g_i_ev  = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+        g_i_ev  = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
         g_i_mx  = mini_os_mutex_create("imx");
         g_i_cb  = 0;
 
@@ -36,7 +36,7 @@ void t08_run(void)
             /* 主上下文验证 ISR 的效果 */
             CHECK("isr: sem count visible in thread", mini_os_semaphore_take(g_i_sem, 10U) == 0);
             CHECK("isr: event bit visible in thread",
-                  mini_os_event_group_wait(g_i_ev, 0x8U, 10U, &ev) == 0 && (ev & 0x8U));
+                  mini_os_event_wait(g_i_ev, 0x8U, 10U, &ev) == 0 && (ev & 0x8U));
             CHECK("isr: mutex released by ISR", mini_os_mutex_lock(g_i_mx, 10U) == 0);
             (void)mini_os_mutex_unlock(g_i_mx);
             (void)mini_os_timer_delete(t);
@@ -48,7 +48,7 @@ void t08_run(void)
         static mini_os_queue_t   sq;
         static uint8_t           sq_buf[4 * 4];
         static mini_os_timer_t   st;
-        static mini_os_event_group_t se;
+        static mini_os_event_t se;
         size_t h0 = mini_os_heap_free_space();
         size_t h1;
         uint32_t v = 0x1234U, got = 0;
@@ -64,8 +64,8 @@ void t08_run(void)
                                           MINI_OS_TIMER_FLAG_SOFT, &st) != NULL);
 
         CHECK("static event create",
-              mini_os_event_group_create_static(&se, 0U, MINI_OS_EVENT_OR_TYPE) != NULL);
-        CHECK("static event set", mini_os_event_group_set(&se, 0x1U) == 0);
+              mini_os_event_create_static(&se, 0U, MINI_OS_EVENT_OR_TYPE) != NULL);
+        CHECK("static event set", mini_os_event_set(&se, 0x1U) == 0);
 
         h1 = mini_os_heap_free_space();
         MT_LOG_INFO("st", "static variants heap delta=%d", (int)h1 - (int)h0);
@@ -98,13 +98,13 @@ void t08_run(void)
         CHECK("kill queue: waiter woken with error", g_kill_q_ret != 0);
         (void)mini_os_thread_delete(w);
 
-        g_i_ev = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+        g_i_ev = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
         CHECK("kill event: enable_kill",
-              g_i_ev != NULL && mini_os_event_group_enable_kill(g_i_ev) == 0);
+              g_i_ev != NULL && mini_os_event_enable_kill(g_i_ev) == 0);
         g_kill_ev_ret = -999;
         w = mini_os_thread_create("kb3", 448U, 6U, blk_ev, NULL);
         (void)mini_os_thread_delay_ms(60U);
-        MT_LOG_INFO("st", "kill event: delete ret=%d", (int)mini_os_event_group_delete(g_i_ev));
+        MT_LOG_INFO("st", "kill event: delete ret=%d", (int)mini_os_event_delete(g_i_ev));
         (void)mini_os_thread_delay_ms(80U);
         MT_LOG_INFO("st", "kill event: waiter ret=%d", g_kill_ev_ret);
         CHECK("kill event: waiter woken with error", g_kill_ev_ret != 0);

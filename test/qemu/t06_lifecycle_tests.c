@@ -48,8 +48,8 @@ void t06_run(void)
     f0 = mini_os_heap_free_space();
     for (i = 0; i < LC_N; i++)
     {
-        mini_os_event_group_t *o = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
-        if (o != NULL) (void)mini_os_event_group_delete(o);
+        mini_os_event_t *o = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
+        if (o != NULL) (void)mini_os_event_delete(o);
     }
     f1 = mini_os_heap_free_space();
     MT_LOG_INFO("st", "event delta=%d per=%d", (int)f1 - (int)f0,

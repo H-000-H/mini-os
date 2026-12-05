@@ -16,6 +16,7 @@ void t10_run(void);
 void t11_run(void);
 void t12_run(void);
 void t13_run(void);
+void t14_run(void);
 
 int g_pass;
 int g_fail;
@@ -28,13 +29,13 @@ int g_fail;
 static int want(unsigned idx)
 {
     char        code[3];
-    const char *sel = TEST_PHASES;
+    const char* sel = TEST_PHASES;
     char        buf[256];
-    const char *p;
+    const char* p;
     size_t      n = 0;
 
     if (sel[0] == '\0')
-        return 1;                       /* empty = run everything */
+        return 1; /* empty = run everything */
 
     code[0] = (char)('0' + idx / 10u);
     code[1] = (char)('0' + idx % 10u);
@@ -45,31 +46,30 @@ static int want(unsigned idx)
     buf[n] = '\0';
 
     for (p = buf; (p = strstr(p, code)) != NULL; p += 2)
-    {
         if ((p == buf || p[-1] == ',') && (p[2] == '\0' || p[2] == ','))
             return 1;
-    }
     return 0;
 }
 
-static const char *const k_names[14] = {
-    "basics/Fpu/cache", "functional", "boundary", "mini-os specific",
-    "vs FreeRTOS", "stress", "lifecycle", "uncovered",
-    "isr/static/kill", "timeslice/edf/pool", "api boundary", "abuse",
-    "remaining", "deadline/wrap",
+static const char* const k_names[15] = {
+    "basics/Fpu/cache", "functional", "boundary", "mini-os specific", "vs FreeRTOS", "stress", "lifecycle", "uncovered", "isr/static/kill", "timeslice/edf/pool", "api boundary", "abuse", "remaining", "deadline/wrap", "event bitmap",
 };
 
-#define RUN(idx, fn)                                                  \
-    do {                                                              \
-        if (want(idx)) {                                              \
-            printf("\n== phase %02u: %s\n", idx, k_names[idx]);       \
-            fn();                                                     \
-        } else {                                                      \
-            printf("-- phase %02u skipped (%s)\n", idx, k_names[idx]); \
-        }                                                             \
+#define RUN(idx, fn)                                                                                                                                                                                                                                     \
+    do                                                                                                                                                                                                                                                   \
+    {                                                                                                                                                                                                                                                    \
+        if (want(idx))                                                                                                                                                                                                                                   \
+        {                                                                                                                                                                                                                                                \
+            printf("\n== phase %02u: %s\n", idx, k_names[idx]);                                                                                                                                                                                          \
+            fn();                                                                                                                                                                                                                                        \
+        }                                                                                                                                                                                                                                                \
+        else                                                                                                                                                                                                                                             \
+        {                                                                                                                                                                                                                                                \
+            printf("-- phase %02u skipped (%s)\n", idx, k_names[idx]);                                                                                                                                                                                   \
+        }                                                                                                                                                                                                                                                \
     } while (0)
 
-static void runner(void *param)
+static void runner(void* param)
 {
     (void)param;
 
@@ -77,20 +77,21 @@ static void runner(void *param)
 
     printf("phases: %s\n", TEST_PHASES[0] ? TEST_PHASES : "all");
 
-    RUN(0,  t00_run);
-    RUN(1,  t01_run);
-    RUN(2,  t02_run);
-    RUN(3,  t03_run);
-    RUN(4,  t04_run);
-    RUN(5,  t05_run);
-    RUN(6,  t06_run);
-    RUN(7,  t07_run);
-    RUN(8,  t08_run);
-    RUN(9,  t09_run);
+    RUN(0, t00_run);
+    RUN(1, t01_run);
+    RUN(2, t02_run);
+    RUN(3, t03_run);
+    RUN(4, t04_run);
+    RUN(5, t05_run);
+    RUN(6, t06_run);
+    RUN(7, t07_run);
+    RUN(8, t08_run);
+    RUN(9, t09_run);
     RUN(10, t10_run);
     RUN(11, t11_run);
     RUN(12, t12_run);
     RUN(13, t13_run);
+    RUN(14, t14_run);
 
     printf("\nRESULT: %d pass, %d fail\n", g_pass, g_fail);
     /* Exit QEMU cleanly via ARM semihosting SYS_EXIT (0x18, ADP_Stopped_ApplicationExit). */

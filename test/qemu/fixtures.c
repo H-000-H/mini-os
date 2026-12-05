@@ -223,16 +223,16 @@ void stress_worker(void *param)
 
         /* 事件组：自己的组，set 后等 */
         {
-            mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+            mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
             mini_os_uint32_t       got = 0;
             if (e != NULL)
             {
-                (void)mini_os_event_group_set(e, 0x2U);
-                if (mini_os_event_group_wait(e, 0x2U, 20U, &got) == 0)
+                (void)mini_os_event_set(e, 0x2U);
+                if (mini_os_event_wait(e, 0x2U, 20U, &got) == 0)
                 {
                     g_st_evt_ok++;
                 }
-                (void)mini_os_event_group_delete(e);
+                (void)mini_os_event_delete(e);
             }
         }
 
@@ -515,7 +515,7 @@ void rr_worker(void *param)
 }
 mini_os_semaphore_t   *g_i_sem;
 mini_os_queue_t       *g_i_q;
-mini_os_event_group_t *g_i_ev;
+mini_os_event_t *g_i_ev;
 mini_os_mutex_t       *g_i_mx;
 volatile int g_i_cb;
 volatile int g_i_send_ret;
@@ -533,7 +533,7 @@ void isr_cb(void *arg)
     g_i_send_ret  = (int)mini_os_queue_send_isr(g_i_q, &m);
     g_i_recv_ret  = (int)mini_os_queue_receive_isr(g_i_q, &m);
     g_i_sem_ret   = (int)mini_os_semaphore_give_isr(g_i_sem);
-    g_i_ev_ret    = (int)mini_os_event_group_set_isr(g_i_ev, 0x8U);
+    g_i_ev_ret    = (int)mini_os_event_set_isr(g_i_ev, 0x8U);
     g_i_mx_ret    = (int)mini_os_mutex_lock_isr(g_i_mx);
     if (g_i_mx_ret == 0)
     {
@@ -550,7 +550,7 @@ void blk_sem(void *p) { (void)p; g_kill_sem_ret = (int)mini_os_semaphore_take(g_
 
 void blk_q(void *p)   { uint32_t v; (void)p; g_kill_q_ret = (int)mini_os_queue_receive(g_i_q, &v, 3000U); for(;;) (void)mini_os_thread_delay_ms(1000U); }
 
-void blk_ev(void *p)  { mini_os_uint32_t v; (void)p; g_kill_ev_ret = (int)mini_os_event_group_wait(g_i_ev, 0x1U, 3000U, &v); for(;;) (void)mini_os_thread_delay_ms(1000U); }
+void blk_ev(void *p)  { mini_os_uint32_t v; (void)p; g_kill_ev_ret = (int)mini_os_event_wait(g_i_ev, 0x1U, 3000U, &v); for(;;) (void)mini_os_thread_delay_ms(1000U); }
 volatile int g_ts_a;
 volatile int g_ts_b;
 
@@ -655,14 +655,14 @@ void mx_foreign(void *p)
     g_ab_foreign_ret = (int)mini_os_mutex_unlock(g_ab_mx);   /* 非 owner 解锁 */
     for (;;) (void)mini_os_thread_delay_ms(1000U);
 }
-mini_os_event_group_t *g_ev_busy;
+mini_os_event_t *g_ev_busy;
 volatile uint32_t g_ev_isr_cnt;
 volatile uint32_t g_ev_thread_cnt;
 
 void ev_isr_cb(void *arg)
 {
     (void)arg;
-    (void)mini_os_event_group_set_isr(g_ev_busy, 0x1U);
+    (void)mini_os_event_set_isr(g_ev_busy, 0x1U);
     g_ev_isr_cnt++;
 }
 
@@ -672,10 +672,10 @@ void ev_waiter(void *p)
     (void)p;
     for (;;)
     {
-        if (mini_os_event_group_wait(g_ev_busy, 0x1U, 100U, &got) == 0)
+        if (mini_os_event_wait(g_ev_busy, 0x1U, 100U, &got) == 0)
         {
             g_ev_thread_cnt++;
-            (void)mini_os_event_group_clear(g_ev_busy, 0x1U);
+            (void)mini_os_event_clear(g_ev_busy, 0x1U);
         }
     }
 }

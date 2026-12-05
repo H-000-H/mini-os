@@ -94,16 +94,16 @@ void t12_run(void)
 
     /* R6. 事件组 clear 指定一位，不影响其他位 */
     {
-        mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+        mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
         mini_os_uint32_t       got = 0;
         if (e != NULL)
         {
-            (void)mini_os_event_group_set(e, 0x7U);
-            CHECK("event clear one bit", mini_os_event_group_clear(e, 0x2U) == 0);
-            CHECK("event clear: bit gone", mini_os_event_group_wait(e, 0x2U, 10U, &got) == MINI_OS_ERR_TIMEOUT);
+            (void)mini_os_event_set(e, 0x7U);
+            CHECK("event clear one bit", mini_os_event_clear(e, 0x2U) == 0);
+            CHECK("event clear: bit gone", mini_os_event_wait(e, 0x2U, 10U, &got) == MINI_OS_ERR_TIMEOUT);
             CHECK("event clear: other bits intact",
-                  mini_os_event_group_wait(e, 0x5U, 10U, &got) == 0 && (got & 0x5U) == 0x5U);
-            (void)mini_os_event_group_delete(e);
+                  mini_os_event_wait(e, 0x5U, 10U, &got) == 0 && (got & 0x5U) == 0x5U);
+            (void)mini_os_event_delete(e);
         }
     }
 

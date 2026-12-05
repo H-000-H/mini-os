@@ -26,15 +26,15 @@ typedef struct mini_os_mutex mini_os_mutex_t;
  */
 struct mini_os_mutex
 {
-    mini_os_semaphore_t semaphore;      /**< Embedded binary semaphore (count/max_count = 1) */
-    mini_os_uint8_t     depth;          /**< Same-owner lock count (0 = unlocked) */
-    mini_os_bool_t      is_recursive;    /**< MINI_OS_TRUE if owner re-locking is allowed */
-    mini_os_thread_t*   owner;          /**< Holding thread, or MINI_OS_NULL when unlocked */
-    mini_os_list_t      hold_node;      /**< Links into owner->hold_list while held */
-    mini_os_obj_t       obj;            /**< Object lifecycle, reference count, and kill policy */
+    mini_os_semaphore_t semaphore;    /**< Embedded binary semaphore (count/max_count = 1) */
+    mini_os_thread_t*   owner;        /**< Holding thread, or MINI_OS_NULL when unlocked */
+    mini_os_list_t      hold_node;    /**< Links into owner->hold_list while held */
 #if MINI_OS_FIND_BY_NAME
-    mini_os_list_t g_list_node;         /**< Node in global name registry */
+    mini_os_list_t g_list_node;       /**< Node in global name registry */
 #endif
+    mini_os_obj_t   obj;              /**< Object lifecycle, reference count, and kill policy */
+    mini_os_uint8_t depth;            /**< Same-owner lock count (0 = unlocked) */
+    mini_os_bool_t  is_recursive;     /**< MINI_OS_TRUE if owner re-locking is allowed */
 };
 
 /**

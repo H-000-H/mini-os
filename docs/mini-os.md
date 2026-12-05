@@ -39,7 +39,7 @@
 | :--- | :--- |
 | Scheduling | 32-level priority preemption, O(1) ready bitmap, same-priority rotation, optional round-robin time slicing, and optional deadline scheduling (same-priority EDF and global `SCHED_DEADLINE` with CBS + GRUB reclaiming + miss reporting) |
 | Thread | Dynamic and static creation/deletion, suspend/resume, dynamic priority change (with PI rollback), cleanup callback, idle hook, and optional detach/join |
-| Sync | Counting/binary semaphores, optional recursive mutexes with chained priority and deadline inheritance, and optional 32-bit event groups |
+| Sync | Counting/binary semaphores, optional recursive mutexes with chained priority and deadline inheritance, and optional 32-bit bitmap event objects |
 | Communication | Fixed-size message queues (blocking send/receive and ISR variants) |
 | Timer | Optional `HARD` (tick/ISR context) and `SOFT` (dedicated service thread) timers on a separate timer wheel |
 | Memory | First-fit heap (splitting, adjacent coalescing, dual-magic double-free detection) plus optional slab allocator over linker-defined heap bounds |
@@ -142,9 +142,14 @@ Two independent switches—both `0` (off) by default—add deadline scheduling. 
 - **Chained propagation and rollback**: priority and deadline boosts walk `wait_mutex` pointers up to `MINI_OS_MUTEX_PI_CHAIN_MAX` hops (bounding wait cycles); `mini_os_thread_set_priority()` and `mini_os_thread_set_deadline()` recompute effective values against `hold_list`.
 - **Structure and deletion**: embeds a binary semaphore with optional recursion (`is_recursive` + depth); `mini_os_mutex_delete()` wakes waiters as timeout-equivalent and clears their `wait_mutex` pointers.
 
-### 3.4 Event Group (`event.c`, Optional)
+### 3.4 Event Object (`event.c`, Optional)
 
-- 32-bit event flags supporting `OR` and `WHOLE` (all-bits) waits with optional auto-clear.
+- **Standalone bitmap object, not a per-TCB slot**: any task or ISR can set bits on the same object and multiple waiters can park on it. A parked waiter publishes its mask in `mini_os_thread::wait_mask`, so callers need no waiter record; a thread can park on one event object at a time, like any other sync object.
+- **Two bitmaps, separate writers**: `event` is the trigger/state bitmap, written by `set()` / `set_isr()` / `set_all()` (and the give aliases), by `clear()`, and by `wait()` when auto-clear is on. `registered_bits` caches the union of the parked waiter masks and is written only by `wait()` (folded in before parking, rebuilt from the wait list on return), so bits nobody waits for stay latched until a waiter registers them and an unmatched producer skips the wait-list scan in O(1).
+- **Snapshot consumption**: a successful `wait` consumes every bit in `event & mask` in one call and returns the matched set, so a multi-bit set arrives as a single snapshot. Bit `0` is the highest priority: scan the result with `MINI_OS_CTZ` to handle events in order. With `set_auto_clear(false)` the object degrades to a plain state flag word (bits retained, repeated waits keep succeeding).
+- **Match modes**: `MINI_OS_EVENT_OR_TYPE` wakes on any bit of the mask, `MINI_OS_EVENT_WHOLE_TYPE` requires all of them (and `set` replaces the whole bitmap in WHOLE mode).
+- **API**: `mini_os_event_create()` / `_create_static()` / `_delete()` / `_delete_static()` / `_enable_kill()`, `mini_os_event_set()` / `_set_isr()` / `_set_all()`, `mini_os_event_get()` / `_clear()` / `_set_auto_clear()`, `mini_os_event_wait()`. Notification-style inline aliases: `give`, `give_isr`, `give_all`, `take`, `take_all`, `try_take` — they target OR-mode objects (on a WHOLE object `give` replaces the bitmap). `set_isr` / `give_isr` never switch context directly; call `mini_os_schedule_yield_isr()` before leaving the ISR.
+- **Lifecycle**: reference-counted like the other primitives (an in-flight call or a parked waiter rejects deletion with `MINI_OS_ERR_REJECT` unless `kill` is armed). With kill armed, parked waiters wake with `MINI_OS_ERR_DEAD` and clear their `wait_mask`.
 - Controlled by `MINI_OS_EVENT` (off by default; when disabled, `src/event.c` is excluded from the build).
 
 ---
@@ -228,7 +233,7 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_TIMER` | `bool` / `n` | Software timer module (`src/timer.c` and SysTick hook omitted when `n`) |
 | `MINI_OS_TIMER_THREAD_STACK_SIZE` | `int` / `512` | `SOFT` timer thread stack (≥ min stack, 8-byte aligned; depends on `MINI_OS_TIMER`) |
 | `MINI_OS_TIME_SLICE` | `bool` / `n` | Same-priority round-robin time slicing |
-| `MINI_OS_EVENT` | `bool` / `n` | 32-bit event groups (`src/event.c` omitted when `n`) |
+| `MINI_OS_EVENT` | `bool` / `n` | 32-bit bitmap event objects (`src/event.c` omitted when `n`) |
 | `MINI_OS_THREAD_DETACH` | `bool` / `n` | Thread `detach`/`join` support (adds corpse fields to TCB) |
 | `MINI_OS_THREAD_EDF` | `bool` / `n` | Same-priority EDF ordering (§2.5 A) |
 | `MINI_OS_THREAD_DEADLINE` | `bool` / `n` | Global `SCHED_DEADLINE` class (§2.5 B) |

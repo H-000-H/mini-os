@@ -396,20 +396,4 @@
 #define MINI_OS_THREAD_DEADLINE 0
 #endif
 
-/* Reserved per-TCB direct task notifications. */
-#ifdef CONFIG_MINI_OS_NOTIFY
-#define MINI_OS_NOTIFY CONFIG_MINI_OS_NOTIFY
-#elif defined(MINI_OS_NOTIFY)
-/* external override */
-#else
-#define MINI_OS_NOTIFY 0
-#endif
-
-#ifdef CONFIG_MINI_OS_NOTIFY_ARRAY_ENTRIES
-#define MINI_OS_NOTIFY_ARRAY_ENTRIES CONFIG_MINI_OS_NOTIFY_ARRAY_ENTRIES
-#elif defined(MINI_OS_NOTIFY_ARRAY_ENTRIES)
-/* external override */
-#else
-#define MINI_OS_NOTIFY_ARRAY_ENTRIES 1u
-#endif
 #endif /* MINI_CONFIG_H */

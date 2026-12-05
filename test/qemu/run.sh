@@ -22,6 +22,7 @@ if [ "$1" = "--list" ]; then
 11  abuse (over-give, bad unlock, mass create/delete, event/timer churn)
 12  priority preempt, SOFT timer, delete semantics, cleanup
 13  DEADLINE throttle/miss/finish, tick wrap
+14  unified event bitmap (OR/WHOLE, snapshot take, give/take aliases, registered cache, ISR, kill)
 MSG
     exit 0
 fi
@@ -29,7 +30,7 @@ fi
 SEL=""
 for a in "$@"; do
     case "$a" in
-        [0-9]|0[0-9]|1[0-3]) SEL="${SEL:+$SEL;}$(printf '%02d' "$a")" ;;
+        [0-9]|0[0-9]|1[0-9]) SEL="${SEL:+$SEL;}$(printf '%02d' "$a")" ;;
         *) echo "unknown phase: $a (use --list)"; exit 2 ;;
     esac
 done

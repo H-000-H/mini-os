@@ -18,7 +18,7 @@ implementing the `arch/` port layer — the scheduler and synchronization primit
 | Thread | Dynamic and static creation; suspend / resume; runtime priority updates (with PI rollback); `yield`; tick, millisecond, and absolute-tick delays; exit cleanup callback; dedicated idle thread and hook; optional detach / join |
 | Semaphore | Counting and binary; `give` / `take` plus `*_isr` variants; `kill` support (wakes parked takers with `MINI_OS_ERR_DEAD`) |
 | Mutex | Optional recursive locking; chained priority and deadline inheritance; `kill_held` force-releases locks held by a deleted thread |
-| Event group | Optional 32-bit flags with OR / WHOLE wait modes and optional auto-clear |
+| Event object | Optional 32-bit bitmap with OR / WHOLE match, snapshot consumption (bit 0 highest), `get` / `clear` / auto-clear, `give` / `take` aliases, ISR-safe `set`, `kill` support |
 | Queue | Fixed-size message FIFO with blocking send / receive, `*_isr` variants, and `kill` support |
 | Timer | Optional hard timers (tick / ISR context) and soft timers (dedicated service thread); one-shot and periodic modes on a dedicated timer wheel |
 | Memory | First-fit heap with block splitting and adjacent coalescing; optional slab allocator; heap bounds supplied by the linker script |
@@ -39,7 +39,7 @@ Every option resolves in the same order:
 | Optional feature (off by default) | Switch |
 | :--- | :--- |
 | Software timer | `MINI_OS_TIMER` |
-| Event group | `MINI_OS_EVENT` |
+| Event object | `MINI_OS_EVENT` |
 | Find by name | `MINI_OS_FIND_BY_NAME` |
 | Detach / join | `MINI_OS_THREAD_DETACH` |
 | Spinlock | `MINI_OS_SPINLOCK` |
@@ -54,9 +54,9 @@ Every option resolves in the same order:
 > `=y`**, whereas `=1` is silently ignored). Passing `-DCONFIG_<NAME>=1` from a parent CMake project
 > also works and bypasses Kconfig.
 >
-> Note: `CMakeLists.txt` includes `src/timer.c` and `src/event.c` based on `.config`. If you enable
-> `MINI_OS_TIMER` or `MINI_OS_EVENT` purely via `-D` when `.config` is present, add the corresponding
-> `.c` file to `target_sources()` as well.
+> Note: `CMakeLists.txt` includes `src/timer.c` and `src/event.c` based on `.config`.
+> If you enable `MINI_OS_TIMER` or `MINI_OS_EVENT` purely via `-D` when `.config`
+> is present, add the corresponding `.c` file to `target_sources()` as well.
 
 ## Heap Region
 

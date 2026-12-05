@@ -121,12 +121,12 @@ void t11_run(void)
         bad = 0;
         for (i = 0; i < 200; i++)
         {
-            mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+            mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
             mini_os_uint32_t       got = 0;
             if (e == NULL) { bad++; continue; }
-            (void)mini_os_event_group_set(e, 0x1U);
-            (void)mini_os_event_group_wait(e, 0x1U, 10U, &got);
-            (void)mini_os_event_group_delete(e);
+            (void)mini_os_event_set(e, 0x1U);
+            (void)mini_os_event_wait(e, 0x1U, 10U, &got);
+            (void)mini_os_event_delete(e);
         }
         CHECK("churn: 200 event create/set/wait/delete", bad == 0);
 
@@ -154,7 +154,7 @@ void t11_run(void)
 
     /* D. 事件组高频使用：ISR 高频 set + 线程 wait/clear */
     {
-        mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+        mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
         mini_os_timer_t       *t;
         mini_os_thread_t      *w;
 
@@ -177,7 +177,7 @@ void t11_run(void)
             (void)mini_os_timer_delete(t);
             (void)mini_os_thread_delete(w);
         }
-        if (e) (void)mini_os_event_group_delete(e);
+        if (e) (void)mini_os_event_delete(e);
     }
 
     /* E. 定时器高频 start/stop 翻转 */

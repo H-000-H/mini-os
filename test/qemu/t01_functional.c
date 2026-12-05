@@ -55,13 +55,13 @@ void t01_run(void)
 
     /* 5. 事件组 */
     {
-        mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+        mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
         mini_os_uint32_t       got = 0;
         CHECK("event create", e != NULL);
         if (e != NULL)
         {
-            CHECK("event set", mini_os_event_group_set(e, 0x1U) == 0);
-            CHECK("event wait", mini_os_event_group_wait(e, 0x1U, 50U, &got) == 0);
+            CHECK("event set", mini_os_event_set(e, 0x1U) == 0);
+            CHECK("event wait", mini_os_event_wait(e, 0x1U, 50U, &got) == 0);
             CHECK("event mask match", (got & 0x1U) != 0U);
         }
     }

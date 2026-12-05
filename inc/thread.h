@@ -12,8 +12,8 @@
 extern "C"
 {
 #endif
-#include <memory.h>
 #include <list.h>
+#include <memory.h>
 #include <mini_config.h>
 #include <obj.h>
 #include <redef.h>
@@ -61,48 +61,41 @@ typedef enum
  */
 struct mini_os_thread
 {
+    /* Word-aligned block first (pointers, list nodes, 32-bit scalars), byte-sized fields in one
+     * tail group: the TCB then carries no inner padding. sp must stay first for port.S. */
     void*                 sp;                                     /**< Saved stack pointer (must be first field; read by port.S) */
     char                  thread_name[MINI_OS_THREADS_NAME_LEN];  /**< NUL-terminated name */
     mini_os_list_t        list_node;                              /**< Ready/running queue, time wheel, or defunct list node */
     mini_os_list_t        wait_node;                              /**< Sync-object wait list node */
     mini_os_list_t*       wait_list;                              /**< Sync wait list currently parked on (MINI_OS_NULL if none) */
-    mini_os_bool_t        wait_status;                            /**< MINI_OS_TRUE if woken by event, MINI_OS_FALSE on timeout/cancel */
     mini_os_wait_ref_t    wait_refs[MINI_OS_THREAD_WAIT_REF_MAX]; /**< In-flight object references of parked sync calls (LIFO) */
-    mini_os_uint8_t       wait_ref_depth;                         /**< Active entries in wait_refs */
     struct mini_os_mutex* wait_mutex;                             /**< Mutex currently blocked on (MINI_OS_NULL if none) */
     void (*entry)(void*);                                         /**< Entry function */
-    void*                  param;                                 /**< Entry function argument */
-    void*                  stack_addr;                            /**< Stack buffer base */
-    mini_os_uint32_t       stack_size;                            /**< Stack size in bytes */
-    mini_os_thread_state_t state;                                 /**< Lifecycle state */
-    mini_os_err_t          err;                                   /**< Last error code */
-    mini_os_uint8_t        priority;                              /**< Effective priority (0 = highest; may be boosted by PI) */
-    mini_os_uint8_t        base_priority;                         /**< User-assigned priority before inheritance */
-    mini_os_list_t         hold_list;                             /**< Held mutexes linked via mini_os_mutex::hold_node */
-    mini_os_uint32_t       round;                                 /**< Remaining full time-wheel revolutions */
-    mini_os_tick_t         resume_time;                           /**< Frozen delay ticks captured on suspend (0 if none) */
-    mini_os_uint8_t        wheel_slot;                            /**< Time-wheel slot while parked; MINI_OS_TICK_WHEEL if unlinked */
-    mini_os_user_data_t    user_data;                             /**< Opaque user word */
+    void*                 param;                                  /**< Entry function argument */
+    void*                 stack_addr;                             /**< Stack buffer base */
+    mini_os_uint32_t      stack_size;                             /**< Stack size in bytes */
+    mini_os_err_t         err;                                    /**< Last error code */
+    mini_os_uint32_t      round;                                  /**< Remaining full time-wheel revolutions */
+    mini_os_tick_t        resume_time;                            /**< Frozen delay ticks captured on suspend (0 if none) */
+    mini_os_user_data_t   user_data;                              /**< Opaque user word */
     void (*thread_cleanup)(void*);                                /**< Optional hook invoked by mini_os_thread_exit() */
-    void*                  thread_cleanup_arg;                    /**< Argument passed to thread_cleanup */
+    void*                 thread_cleanup_arg;                     /**< Argument passed to thread_cleanup */
+    mini_os_list_t        hold_list;                              /**< Held mutexes linked via mini_os_mutex::hold_node */
 #if MINI_OS_EVENT
-    mini_os_uint32_t       wait_mask;                             /**< Expected event bits while parked on an event group */
+    mini_os_uint32_t wait_mask;                                   /**< Expected event bits while parked on an event object */
 #endif
 #if MINI_OS_FIND_BY_NAME
-    mini_os_list_t         g_list_node;                           /**< Global name-registry node */
+    mini_os_list_t g_list_node;                                   /**< Global name-registry node */
 #endif
 #if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
-    mini_os_sched_policy_t sched_policy;                          /**< Scheduling policy (NORMAL / EDF / DEADLINE) */
-    mini_os_tick_t         dl_deadline_time;                      /**< Own absolute deadline in ticks (0 = none) */
-    mini_os_tick_t         dl_deadline_inherit;                   /**< Earliest deadline inherited via held mutexes (0 = none; promotes into DL class when MINI_OS_THREAD_DEADLINE is enabled) */
+    mini_os_tick_t dl_deadline_time;                              /**< Own absolute deadline in ticks (0 = none) */
+    mini_os_tick_t dl_deadline_inherit;                           /**< Earliest deadline inherited via held mutexes (0 = none; promotes into DL class when MINI_OS_THREAD_DEADLINE is enabled) */
 #endif
 #if MINI_OS_THREAD_DEADLINE
     mini_os_tick_t            dl_run_time;                        /**< CBS CPU budget per period (ticks) */
     mini_os_tick_t            dl_budget;                          /**< Remaining budget in current period (ticks) */
     mini_os_uint32_t          dl_budget_frac;                     /**< Sub-tick budget spent (1/2^20 tick units) */
     mini_os_tick_t            dl_period;                          /**< Replenishment period (ticks) */
-    mini_os_bool_t            dl_throttled;                       /**< MINI_OS_TRUE while throttled until next period */
-    mini_os_bool_t            dl_job_done;                        /**< MINI_OS_TRUE once current job called mini_os_deadline_job_finish() */
     struct mini_os_semaphore* dl_activation;                      /**< Per-task semaphore waited on in mini_os_deadline_job_finish() */
     mini_os_uint32_t          dl_miss_count;                      /**< Cumulative missed deadlines */
     mini_os_uint32_t          dl_finish_count;                    /**< Cumulative completed jobs */
@@ -114,11 +107,27 @@ struct mini_os_thread
     mini_os_tick_t remain_tick;                                   /**< Remaining ticks in current quantum */
 #endif
 #if MINI_OS_THREAD_DETACH
-    mini_os_bool_t            is_detach;                          /**< MINI_OS_TRUE if idle reaps corpse; MINI_OS_FALSE if pinned for join */
-    mini_os_bool_t            is_joining;                         /**< MINI_OS_TRUE while a joiner is actively waiting */
-    mini_os_bool_t            is_terminated;                      /**< MINI_OS_TRUE once exited */
     void*                     exit_retval;                        /**< Exit value passed to mini_os_thread_exit() */
     struct mini_os_semaphore* join_wait_sem;                      /**< Semaphore signaling exit to a joiner */
+#endif
+    /* Byte-sized tail: flags, counters, and short enums. */
+    mini_os_bool_t         wait_status;                           /**< MINI_OS_TRUE if woken by event, MINI_OS_FALSE on timeout/cancel */
+    mini_os_uint8_t        wait_ref_depth;                        /**< Active entries in wait_refs */
+    mini_os_thread_state_t state;                                 /**< Lifecycle state */
+    mini_os_uint8_t        priority;                              /**< Effective priority (0 = highest; may be boosted by PI) */
+    mini_os_uint8_t        base_priority;                         /**< User-assigned priority before inheritance */
+    mini_os_uint8_t        wheel_slot;                            /**< Time-wheel slot while parked; MINI_OS_TICK_WHEEL if unlinked */
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+    mini_os_sched_policy_t sched_policy;                          /**< Scheduling policy (NORMAL / EDF / DEADLINE) */
+#endif
+#if MINI_OS_THREAD_DEADLINE
+    mini_os_bool_t dl_throttled;                                  /**< MINI_OS_TRUE while throttled until next period */
+    mini_os_bool_t dl_job_done;                                   /**< MINI_OS_TRUE once current job called mini_os_deadline_job_finish() */
+#endif
+#if MINI_OS_THREAD_DETACH
+    mini_os_bool_t is_detach;                                     /**< MINI_OS_TRUE if idle reaps corpse; MINI_OS_FALSE if pinned for join */
+    mini_os_bool_t is_joining;                                    /**< MINI_OS_TRUE while a joiner is actively waiting */
+    mini_os_bool_t is_terminated;                                 /**< MINI_OS_TRUE once exited */
 #endif
     // clang-format on
 };

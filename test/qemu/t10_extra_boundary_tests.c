@@ -64,36 +64,36 @@ void t10_run(void)
 
     /* D. 事件组 WHOLE / auto-clear 语义 */
     {
-        mini_os_event_group_t *ew = mini_os_event_group_create(0U, MINI_OS_EVENT_WHOLE_TYPE);
+        mini_os_event_t *ew = mini_os_event_create(0U, MINI_OS_EVENT_WHOLE_TYPE);
         mini_os_uint32_t       got = 0;
         if (ew != NULL)
         {
             /* WHOLE 语义：set() 是"覆盖状态"而非累积位（event.c: WHOLE: the flags are replaced） */
-            (void)mini_os_event_group_set(ew, 0x1U);
+            (void)mini_os_event_set(ew, 0x1U);
             CHECK("event WHOLE: partial bits -> timeout",
-                  mini_os_event_group_wait(ew, 0x3U, 20U, &got) == MINI_OS_ERR_TIMEOUT);
+                  mini_os_event_wait(ew, 0x3U, 20U, &got) == MINI_OS_ERR_TIMEOUT);
             CHECK("event WHOLE: partial mask still satisfiable",
-                  mini_os_event_group_wait(ew, 0x1U, 20U, &got) == 0 && (got & 0x1U));
-            (void)mini_os_event_group_set(ew, 0x2U);           /* 覆盖掉 0x1 */
+                  mini_os_event_wait(ew, 0x1U, 20U, &got) == 0 && (got & 0x1U));
+            (void)mini_os_event_set(ew, 0x2U);           /* 覆盖掉 0x1 */
             CHECK("event WHOLE: set replaces previous state",
-                  mini_os_event_group_wait(ew, 0x1U, 20U, &got) == MINI_OS_ERR_TIMEOUT);
-            (void)mini_os_event_group_set(ew, 0x3U);           /* 一次给全 */
+                  mini_os_event_wait(ew, 0x1U, 20U, &got) == MINI_OS_ERR_TIMEOUT);
+            (void)mini_os_event_set(ew, 0x3U);           /* 一次给全 */
             CHECK("event WHOLE: all bits -> ok",
-                  mini_os_event_group_wait(ew, 0x3U, 20U, &got) == 0 && (got & 0x3U) == 0x3U);
-            (void)mini_os_event_group_delete(ew);
+                  mini_os_event_wait(ew, 0x3U, 20U, &got) == 0 && (got & 0x3U) == 0x3U);
+            (void)mini_os_event_delete(ew);
         }
 
         {
-            mini_os_event_group_t *ec = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
+            mini_os_event_t *ec = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
             if (ec != NULL)
             {
-                (void)mini_os_event_group_set_auto_clear(ec, MINI_OS_TRUE);
-                (void)mini_os_event_group_set(ec, 0x4U);
+                (void)mini_os_event_set_auto_clear(ec, MINI_OS_TRUE);
+                (void)mini_os_event_set(ec, 0x4U);
                 CHECK("event auto-clear: first wait ok",
-                      mini_os_event_group_wait(ec, 0x4U, 20U, &got) == 0);
+                      mini_os_event_wait(ec, 0x4U, 20U, &got) == 0);
                 CHECK("event auto-clear: bit cleared after wait",
-                      mini_os_event_group_wait(ec, 0x4U, 20U, &got) == MINI_OS_ERR_TIMEOUT);
-                (void)mini_os_event_group_delete(ec);
+                      mini_os_event_wait(ec, 0x4U, 20U, &got) == MINI_OS_ERR_TIMEOUT);
+                (void)mini_os_event_delete(ec);
             }
         }
     }

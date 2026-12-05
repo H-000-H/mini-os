@@ -91,12 +91,12 @@ void t02_run(void)
 
     /* B5. 事件组等待超时（不 set 直接等） */
     {
-        mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_WHOLE_TYPE);
+        mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_WHOLE_TYPE);
         mini_os_uint32_t       got = 0;
         if (e != NULL)
         {
             CHECK("event wait timeout",
-                  mini_os_event_group_wait(e, 0x4U, 30U, &got) == MINI_OS_ERR_TIMEOUT);
+                  mini_os_event_wait(e, 0x4U, 30U, &got) == MINI_OS_ERR_TIMEOUT);
         }
     }
 

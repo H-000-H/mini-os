@@ -146,26 +146,26 @@ static void test_priority_inherit(void)
 
 static void test_event(void)
 {
-    mini_os_event_group_t *e = mini_os_event_group_create(0U, MINI_OS_EVENT_OR_TYPE);
-    mini_os_event_group_t *w = mini_os_event_group_create(0U, MINI_OS_EVENT_WHOLE_TYPE);
+    mini_os_event_t *e = mini_os_event_create(0U, MINI_OS_EVENT_OR_TYPE);
+    mini_os_event_t *w = mini_os_event_create(0U, MINI_OS_EVENT_WHOLE_TYPE);
     mini_os_uint32_t       got = 0;
 
     T("event create", e != NULL && w != NULL);
-    (void)mini_os_event_group_set(e, 0x2U);
-    T("OR: partial matches", mini_os_event_group_wait(e, 0x6U, 10U, &got) == 0 && (got & 0x2U));
+    (void)mini_os_event_set(e, 0x2U);
+    T("OR: partial matches", mini_os_event_wait(e, 0x6U, 10U, &got) == 0 && (got & 0x2U));
     T("default auto-clear consumed the bit",
-      mini_os_event_group_wait(e, 0x2U, 10U, &got) == MINI_OS_ERR_TIMEOUT);
-    (void)mini_os_event_group_set_auto_clear(e, MINI_OS_FALSE);
-    (void)mini_os_event_group_set(e, 0x2U);
+      mini_os_event_wait(e, 0x2U, 10U, &got) == MINI_OS_ERR_TIMEOUT);
+    (void)mini_os_event_set_auto_clear(e, MINI_OS_FALSE);
+    (void)mini_os_event_set(e, 0x2U);
     T("auto-clear off keeps the bit",
-      mini_os_event_group_wait(e, 0x2U, 10U, &got) == 0 &&
-      mini_os_event_group_wait(e, 0x2U, 10U, &got) == 0);
-    (void)mini_os_event_group_set(w, 0x1U);
-    T("WHOLE: partial -> timeout", mini_os_event_group_wait(w, 0x3U, 10U, &got) == MINI_OS_ERR_TIMEOUT);
-    (void)mini_os_event_group_set(w, 0x3U);
-    T("WHOLE: all bits -> ok", mini_os_event_group_wait(w, 0x3U, 10U, &got) == 0 && (got & 0x3U) == 0x3U);
-    (void)mini_os_event_group_delete(e);
-    (void)mini_os_event_group_delete(w);
+      mini_os_event_wait(e, 0x2U, 10U, &got) == 0 &&
+      mini_os_event_wait(e, 0x2U, 10U, &got) == 0);
+    (void)mini_os_event_set(w, 0x1U);
+    T("WHOLE: partial -> timeout", mini_os_event_wait(w, 0x3U, 10U, &got) == MINI_OS_ERR_TIMEOUT);
+    (void)mini_os_event_set(w, 0x3U);
+    T("WHOLE: all bits -> ok", mini_os_event_wait(w, 0x3U, 10U, &got) == 0 && (got & 0x3U) == 0x3U);
+    (void)mini_os_event_delete(e);
+    (void)mini_os_event_delete(w);
 }
 
 static void test_timer(void)
