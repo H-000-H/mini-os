@@ -27,6 +27,7 @@ mini_os_uint32_t g_global_tick = 0;
 mini_os_uint32_t g_global_tick_overflow = 0;
 #endif
 
+MINI_OS_ASSERT(MINI_OS_PRIORITY >= 2 && MINI_OS_PRIORITY <= 32, "MINI_OS_PRIORITY must be in [2, 32] (single 32-bit ready bitmap)");
 MINI_OS_ASSERT((MINI_OS_TICK_WHEEL & MINI_OS_TICK_WHEEL_MASK) == 0, "MINI_OS_TICK_WHEEL must be a power of 2");
 
 static mini_os_list_t s_wheel[MINI_OS_TICK_WHEEL];
@@ -138,8 +139,18 @@ mini_os_err_t mini_os_schedule_init(void)
  * switches Thread mode onto PSP once the first thread's SP is loaded. */
 mini_os_err_t mini_os_schedule_start(void)
 {
-    MINI_OS_PENDSV_IRQ = 0xFF;  /* lowest priority: never preempts user IRQs */
-    MINI_OS_SYSTICK_IRQ = 0xFE; /* second-lowest */
+    /* Lowest implemented NVIC priority field for PendSV; one step higher for SysTick when
+     * MINI_OS_IRQ_MAX_SYSCALL_PRIORITY permits, else share lowest priority under BASEPRI cap. */
+    const mini_os_uint8_t lowest_prio = (mini_os_uint8_t)(((1u << MINI_OS_NVIC_PRIO_BITS) - 1u) << (8u - MINI_OS_NVIC_PRIO_BITS));
+#if MINI_OS_IRQ_USE_BASEPRI
+    const mini_os_uint8_t second_prio = ((MINI_OS_IRQ_MAX_SYSCALL_PRIORITY) < ((1u << MINI_OS_NVIC_PRIO_BITS) - 1u))
+                                            ? (mini_os_uint8_t)(((1u << MINI_OS_NVIC_PRIO_BITS) - 2u) << (8u - MINI_OS_NVIC_PRIO_BITS))
+                                            : lowest_prio;
+#else
+    const mini_os_uint8_t second_prio = (mini_os_uint8_t)(((1u << MINI_OS_NVIC_PRIO_BITS) - 2u) << (8u - MINI_OS_NVIC_PRIO_BITS));
+#endif
+    MINI_OS_PENDSV_IRQ = lowest_prio;  /* lowest priority: never preempts user IRQs */
+    MINI_OS_SYSTICK_IRQ = second_prio; /* one step above PendSV (still masked by critical sections) */
     mini_os_psp_set(MINI_OS_NONE_THREAD_TO_RESTORE);
     mini_os_yield_trigger();
     mini_os_irq_enable();
@@ -154,6 +165,16 @@ mini_os_err_t mini_os_schedule_switch(void)
 
     if (mini_os_current_thread != MINI_OS_NULL)
     {
+#if MINI_OS_STACK_OVERFLOW_CHECK
+        if (mini_os_current_thread->stack_addr != MINI_OS_NULL &&
+            (*(volatile mini_os_uint32_t*)mini_os_current_thread->stack_addr != MINI_OS_STACK_MAGIC ||
+             (mini_os_uint8_t*)mini_os_current_thread->sp < (mini_os_uint8_t*)mini_os_current_thread->stack_addr + sizeof(mini_os_uint32_t)))
+        {
+            for (;;)
+            {
+            }
+        }
+#endif
         if (mini_os_current_thread->state == MINI_OS_THREAD_STATE_RUNNING)
             mini_os_current_thread->state = MINI_OS_THREAD_STATE_READY;
     }
@@ -192,6 +213,10 @@ mini_os_err_t mini_os_schedule_switch(void)
     }
 
     next_thread = mini_os_container_of(next_node, mini_os_thread_t, list_node);
+#if MINI_OS_TIME_SLICE
+    if (next_thread != mini_os_current_thread && next_thread->init_tick_num > 0 && next_thread->remain_tick == 0)
+        next_thread->remain_tick = next_thread->init_tick_num;
+#endif
     next_thread->state = MINI_OS_THREAD_STATE_RUNNING;
     mini_os_current_thread = next_thread;
     return MINI_OS_OK;
@@ -242,6 +267,13 @@ mini_os_err_t mini_os_schedule_yield_isr(void)
             mini_os_yield_trigger();
     }
     mini_os_irq_restore(irq_level);
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_schedule_preempt(void)
+{
+    (void)mini_os_schedule_yield_isr();
+    mini_os_barrier();
     return MINI_OS_OK;
 }
 
@@ -460,30 +492,38 @@ static void mini_os_dl_tick_decrement(mini_os_thread_t* current)
 }
 
 /* Mark job done (reporting a miss here if already late so the boundary does not double-count),
- * then sleep on dl_activation until the period boundary starts the next job. */
+ * then sleep in the time wheel until the period boundary starts the next job. */
 mini_os_err_t mini_os_deadline_job_finish(void)
 {
     mini_os_thread_t* current = mini_os_current_thread;
     mini_os_uint32_t  remain;
     mini_os_bool_t    late;
+    mini_os_irq_t     irq;
 
     if (current == MINI_OS_NULL || current->sched_policy != MINI_OS_SCHED_DEADLINE)
         return MINI_OS_ERR_INVAL;
 
+    irq = mini_os_irq_save();
     late = (mini_os_tick_until((mini_os_tick_t)current->dl_deadline_time) == 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    current->dl_job_done = MINI_OS_TRUE;
+    mini_os_irq_restore(irq);
 
     mini_os_dl_report_finish(current);
     if (late == MINI_OS_TRUE)
+    {
+        irq = mini_os_irq_save();
         mini_os_dl_report_miss(current);
-    current->dl_job_done = MINI_OS_TRUE;
+        mini_os_irq_restore(irq);
+    }
 
+    irq = mini_os_irq_save();
     remain = mini_os_tick_until((mini_os_tick_t)current->dl_deadline_time);
     if (remain == 0u)
         remain = 1u;
-    if (current->dl_activation != MINI_OS_NULL)
-        (void)mini_os_semaphore_take(current->dl_activation, (mini_os_tick_t)remain);
-    else
-        mini_os_schedule_delay(remain);
+    mini_os_remove_thread_from_ready_running_list(current);
+    mini_os_wheel_insert(current, remain);
+    mini_os_irq_restore(irq);
+    (void)mini_os_schedule_yield();
     return MINI_OS_OK;
 }
 #endif /* MINI_OS_THREAD_DEADLINE */
@@ -570,10 +610,12 @@ void mini_os_schedule_delay(mini_os_uint32_t ticks)
     mini_os_schedule_yield();
 }
 
-mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t wait_mask, mini_os_tick_t timeout_tick, mini_os_irq_t irq_level, mini_os_obj_t* wait_obj, void* wait_storage, mini_os_size_t wait_size)
+mini_os_err_t mini_os_sync_wait_park_ex(mini_os_list_t* wait_list, mini_os_uint32_t wait_mask, mini_os_tick_t timeout_tick, mini_os_irq_t irq_level, mini_os_obj_t* wait_obj, void* wait_storage, void* wait_aux_free, mini_os_size_t wait_size,
+                                        mini_os_bool_t* out_ref_held)
 {
     mini_os_thread_t* current;
-    mini_os_bool_t    done;
+    mini_os_bool_t    status;
+    mini_os_bool_t    held;
     mini_os_irq_t     irq;
 
     if (wait_list == MINI_OS_NULL || timeout_tick == 0 || mini_os_current_thread == MINI_OS_NULL)
@@ -590,8 +632,8 @@ mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t
 #if MINI_OS_EVENT
     current->wait_mask = wait_mask;
 #endif
-    current->wait_status = MINI_OS_FALSE;
-    mini_os_sync_wait_ref_push(current, wait_obj, wait_storage, wait_size);
+    current->wait_status = MINI_OS_SYNC_WAKE_TIMEOUT;
+    mini_os_sync_wait_ref_push_ex(current, wait_obj, wait_storage, wait_aux_free, wait_size);
     mini_os_list_tail(&current->wait_node, wait_list);
     if (timeout_tick != (mini_os_tick_t)-1)
     {
@@ -601,29 +643,86 @@ mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t
     (void)mini_os_schedule_yield();
 
     irq = mini_os_irq_save();
-    done = current->wait_status;
-    current->wait_status = MINI_OS_TRUE;
-    mini_os_sync_wait_ref_pop(current);
+    status = current->wait_status;
+    current->wait_status = MINI_OS_SYNC_WAKE_OK;
+    held = mini_os_sync_wait_ref_pop(current);
     mini_os_irq_restore(irq);
-    return (done != MINI_OS_FALSE) ? MINI_OS_OK : MINI_OS_ERR_TIMEOUT;
+
+    if (out_ref_held != MINI_OS_NULL)
+        *out_ref_held = held;
+    if (status == MINI_OS_SYNC_WAKE_DEAD)
+        return MINI_OS_ERR_DEAD;
+    return (status != MINI_OS_SYNC_WAKE_TIMEOUT) ? MINI_OS_OK : MINI_OS_ERR_TIMEOUT;
 }
 
-void mini_os_sync_wait_ref_push(mini_os_thread_t* thread, mini_os_obj_t* obj, void* storage, mini_os_size_t size)
+mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t wait_mask, mini_os_tick_t timeout_tick, mini_os_irq_t irq_level, mini_os_obj_t* wait_obj, void* wait_storage, mini_os_size_t wait_size)
+{
+    return mini_os_sync_wait_park_ex(wait_list, wait_mask, timeout_tick, irq_level, wait_obj, wait_storage, MINI_OS_NULL, wait_size, MINI_OS_NULL);
+}
+
+void mini_os_sync_wait_ref_push_ex(mini_os_thread_t* thread, mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size)
 {
     if (thread == MINI_OS_NULL || thread->wait_ref_depth >= (mini_os_uint8_t)MINI_OS_THREAD_WAIT_REF_MAX)
         return;
 
     thread->wait_refs[thread->wait_ref_depth].obj = obj;
     thread->wait_refs[thread->wait_ref_depth].storage = storage;
+    thread->wait_refs[thread->wait_ref_depth].aux_free = aux_free;
     thread->wait_refs[thread->wait_ref_depth].size = size;
     thread->wait_ref_depth = (mini_os_uint8_t)(thread->wait_ref_depth + 1u);
 }
 
-void mini_os_sync_wait_ref_pop(mini_os_thread_t* thread)
+void mini_os_sync_wait_ref_push(mini_os_thread_t* thread, mini_os_obj_t* obj, void* storage, mini_os_size_t size)
 {
+    mini_os_sync_wait_ref_push_ex(thread, obj, storage, MINI_OS_NULL, size);
+}
+
+mini_os_bool_t mini_os_sync_wait_ref_pop(mini_os_thread_t* thread)
+{
+    mini_os_obj_t* obj;
+
     if (thread == MINI_OS_NULL || thread->wait_ref_depth == 0u)
-        return;
+        return MINI_OS_FALSE;
     thread->wait_ref_depth = (mini_os_uint8_t)(thread->wait_ref_depth - 1u);
+    obj = thread->wait_refs[thread->wait_ref_depth].obj;
+    thread->wait_refs[thread->wait_ref_depth].obj = MINI_OS_NULL;
+    return (obj != MINI_OS_NULL) ? MINI_OS_TRUE : MINI_OS_FALSE;
+}
+
+void mini_os_sync_wait_ref_detach(mini_os_thread_t* thread, mini_os_obj_t* obj)
+{
+    mini_os_uint8_t i;
+
+    if (thread == MINI_OS_NULL || obj == MINI_OS_NULL)
+        return;
+    for (i = 0u; i < thread->wait_ref_depth; i++)
+    {
+        if (thread->wait_refs[i].obj == obj)
+        {
+            if (obj->obj_ref > 0u)
+                obj->obj_ref = (mini_os_uint8_t)(obj->obj_ref - 1u);
+            thread->wait_refs[i].obj = MINI_OS_NULL;
+        }
+    }
+}
+
+void mini_os_sync_wait_ref_suspend_release(mini_os_thread_t* thread)
+{
+    mini_os_uint8_t i;
+
+    if (thread == MINI_OS_NULL)
+        return;
+    for (i = thread->wait_ref_depth; i > 0u; i--)
+    {
+        mini_os_wait_ref_t* ref = &thread->wait_refs[i - 1u];
+        mini_os_obj_t*      obj = ref->obj;
+
+        if (obj != MINI_OS_NULL)
+        {
+            ref->obj = MINI_OS_NULL;
+            mini_os_obj_release_ex(obj, ref->storage, ref->aux_free, ref->size);
+        }
+    }
 }
 
 void mini_os_sync_wait_ref_drop_all(mini_os_thread_t* thread)
@@ -631,9 +730,12 @@ void mini_os_sync_wait_ref_drop_all(mini_os_thread_t* thread)
     while (thread != MINI_OS_NULL && thread->wait_ref_depth > 0u)
     {
         mini_os_wait_ref_t* ref = &thread->wait_refs[thread->wait_ref_depth - 1u];
+        mini_os_obj_t*      obj = ref->obj;
 
         thread->wait_ref_depth = (mini_os_uint8_t)(thread->wait_ref_depth - 1u);
-        mini_os_obj_release(ref->obj, ref->storage, ref->size);
+        ref->obj = MINI_OS_NULL;
+        if (obj != MINI_OS_NULL)
+            mini_os_obj_release_ex(obj, ref->storage, ref->aux_free, ref->size);
     }
 }
 
@@ -716,15 +818,23 @@ void mini_os_systick_handler(void)
 #if MINI_OS_LONG_TIME
 mini_os_err_t mini_os_get_tick_long_time(mini_os_uint32_t* tick, mini_os_uint32_t* overflow)
 {
+    mini_os_irq_t irq;
+
+    if (tick == MINI_OS_NULL || overflow == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    irq = mini_os_irq_save();
     *tick = g_global_tick;
     *overflow = g_global_tick_overflow;
+    mini_os_irq_restore(irq);
     return MINI_OS_OK;
 }
 #endif
 
 mini_os_err_t mini_os_get_tick(mini_os_tick_t* tick)
 {
-    *tick = g_global_tick;
+    if (tick == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    *tick = (mini_os_tick_t)g_global_tick;
     return MINI_OS_OK;
 }
 

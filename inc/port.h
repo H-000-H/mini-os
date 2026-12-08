@@ -57,7 +57,7 @@ mini_os_err_t mini_os_cpu_probe(void);
 
 #if MINI_OS_STACK_OVERFLOW_CHECK
 /**
- * @brief Check MSP stack sentinel at `__mini_os_heap_end`; halts if overwritten.
+ * @brief Check MSP stack sentinel at `__mini_os_heap_end` and all live thread PSP sentinels; halts if overwritten.
  */
 void mini_os_stack_overflow_check(void);
 #endif /* MINI_OS_STACK_OVERFLOW_CHECK */

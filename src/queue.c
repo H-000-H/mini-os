@@ -43,39 +43,44 @@ static mini_os_bool_t mini_os_queue_wake_one(mini_os_list_t* wait_list)
     return MINI_OS_TRUE;
 }
 
-/* Wake all waiters on wait_list with report_dead status. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_queue_kill_list(mini_os_bool_t report_dead, mini_os_list_t* wait_list)
+/* Wake all waiters on wait_list with wake_code, settling static refs upfront. Caller holds IRQ lock. */
+static mini_os_bool_t mini_os_queue_kill_list(mini_os_queue_t* queue, mini_os_bool_t is_static, mini_os_bool_t wake_code, mini_os_list_t* wait_list)
 {
-    return mini_os_sync_wake_all(wait_list, report_dead);
+    mini_os_list_t* node;
+    mini_os_list_t* next;
+    mini_os_bool_t  woken = MINI_OS_FALSE;
+
+    for (node = wait_list->next; node != wait_list; node = next)
+    {
+        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
+
+        next = node->next;
+        if (is_static != MINI_OS_FALSE)
+            mini_os_sync_wait_ref_detach(thread, &queue->obj);
+        mini_os_sync_wake_thread(thread, wake_code);
+        woken = MINI_OS_TRUE;
+    }
+    return woken;
 }
 
-/* Drain both send and receive wait lists on destroy; DEAD wakes return OK from park
- * so send/receive re-check destroyed state. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_queue_kill_waiters(mini_os_queue_t* queue)
+/* Drain both send and receive wait lists on destroy. Caller holds IRQ lock. */
+static mini_os_bool_t mini_os_queue_kill_waiters(mini_os_queue_t* queue, mini_os_bool_t is_static)
 {
     mini_os_bool_t killed = MINI_OS_FALSE;
-    mini_os_bool_t report_dead = (mini_os_obj_kill_error(&queue->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    mini_os_bool_t wake_code = (mini_os_obj_kill_error(&queue->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
 
-    if (mini_os_queue_kill_list(report_dead, &queue->send_list) != MINI_OS_FALSE)
+    if (mini_os_queue_kill_list(queue, is_static, wake_code, &queue->send_list) != MINI_OS_FALSE)
         killed = MINI_OS_TRUE;
-    if (mini_os_queue_kill_list(report_dead, &queue->receive_list) != MINI_OS_FALSE)
+    if (mini_os_queue_kill_list(queue, is_static, wake_code, &queue->receive_list) != MINI_OS_FALSE)
         killed = MINI_OS_TRUE;
     return killed;
 }
 
 /* Drop one reference; when the last in-flight user of a destroyed heap queue exits,
- * free msg_base before obj_release reclaims the descriptor. */
+ * obj_release_ex frees msg_base and descriptor atomically under one critical section. */
 static void mini_os_queue_release(mini_os_queue_t* queue)
 {
-    mini_os_irq_t irq = mini_os_irq_save();
-
-    if (mini_os_obj_user_count(&queue->obj) == 1u && mini_os_obj_is_destroyed(&queue->obj) != MINI_OS_FALSE)
-    {
-        if (mini_os_obj_is_heap_owned(&queue->obj) != MINI_OS_FALSE && queue->msg_base != MINI_OS_NULL)
-            (void)mini_os_free(queue->msg_base);
-    }
-    mini_os_irq_restore(irq);
-    mini_os_obj_release(&queue->obj, queue, sizeof(mini_os_queue_t));
+    mini_os_obj_release_ex(&queue->obj, queue, queue->msg_base, sizeof(mini_os_queue_t));
 }
 
 mini_os_queue_t* mini_os_queue_create(const char* name, mini_os_uint16_t msg_size, mini_os_uint8_t depth)
@@ -130,15 +135,20 @@ static mini_os_err_t mini_os_queue_delete_common(mini_os_queue_t* queue, mini_os
             mini_os_irq_restore(irq);
             return MINI_OS_ERR_REJECT;
         }
-        killed = mini_os_queue_kill_waiters(queue);
+        killed = mini_os_queue_kill_waiters(queue, is_static);
     }
     if (mini_os_obj_user_count(&queue->obj) == 1u && is_static == MINI_OS_FALSE && queue->msg_base != MINI_OS_NULL)
-        (void)mini_os_free(queue->msg_base);
+    {
+        void* msg_base = queue->msg_base;
+
+        queue->msg_base = MINI_OS_NULL;
+        (void)mini_os_free(msg_base);
+    }
     (void)mini_os_obj_request_destroy(&queue->obj, queue, sizeof(mini_os_queue_t));
     mini_os_irq_restore(irq);
 
     if (killed != MINI_OS_FALSE)
-        (void)mini_os_schedule_yield();
+        (void)mini_os_schedule_preempt();
     return MINI_OS_OK;
 }
 
@@ -157,6 +167,7 @@ mini_os_err_t mini_os_queue_enable_kill(mini_os_queue_t* queue)
 mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_os_tick_t timeout_tick)
 {
     mini_os_bool_t   woken;
+    mini_os_bool_t   ref_held = MINI_OS_TRUE;
     mini_os_err_t    err;
     mini_os_uint32_t deadline = 0;
 
@@ -193,7 +204,7 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
             woken = mini_os_queue_wake_one(&queue->receive_list);
             mini_os_irq_restore(irq);
             if (woken)
-                (void)mini_os_schedule_yield();
+                (void)mini_os_schedule_preempt();
             err = MINI_OS_OK;
             break;
         }
@@ -212,35 +223,36 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
         }
         /* Park atomically under IRQ lock; recompute remaining ticks on retry to keep
          * total timeout exact if another sender claimed the freed slot first. */
-        if (timeout_tick != MINI_OS_WAIT_FOREVER)
         {
-            mini_os_uint32_t remain = mini_os_tick_until(deadline);
+            void*          aux = (mini_os_obj_is_heap_owned(&queue->obj) != MINI_OS_FALSE) ? queue->msg_base : MINI_OS_NULL;
+            mini_os_tick_t wait_ticks = timeout_tick;
 
-            if (remain == 0u)
+            if (timeout_tick != MINI_OS_WAIT_FOREVER)
             {
-                mini_os_irq_restore(irq);
-                err = MINI_OS_ERR_TIMEOUT;
-                break;
+                mini_os_uint32_t remain = mini_os_tick_until(deadline);
+
+                if (remain == 0u)
+                {
+                    mini_os_irq_restore(irq);
+                    err = MINI_OS_ERR_TIMEOUT;
+                    break;
+                }
+                wait_ticks = (mini_os_tick_t)remain;
             }
-            if (mini_os_sync_wait_park(&queue->send_list, 0u, (mini_os_tick_t)remain, irq, &queue->obj, queue, sizeof(mini_os_queue_t)) != MINI_OS_OK)
-            {
-                err = MINI_OS_ERR_TIMEOUT;
+            err = mini_os_sync_wait_park_ex(&queue->send_list, 0u, wait_ticks, irq, &queue->obj, queue, aux, sizeof(mini_os_queue_t), &ref_held);
+            if (err != MINI_OS_OK)
                 break;
-            }
-        }
-        else if (mini_os_sync_wait_park(&queue->send_list, 0u, timeout_tick, irq, &queue->obj, queue, sizeof(mini_os_queue_t)) != MINI_OS_OK)
-        {
-            err = MINI_OS_ERR_TIMEOUT;
-            break;
         }
     }
-    mini_os_queue_release(queue);
+    if (ref_held != MINI_OS_FALSE)
+        mini_os_queue_release(queue);
     return err;
 }
 
 mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_tick_t timeout_tick)
 {
     mini_os_bool_t   woken;
+    mini_os_bool_t   ref_held = MINI_OS_TRUE;
     mini_os_err_t    err;
     mini_os_uint32_t deadline = 0;
 
@@ -277,7 +289,7 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
             woken = mini_os_queue_wake_one(&queue->send_list);
             mini_os_irq_restore(irq);
             if (woken)
-                (void)mini_os_schedule_yield();
+                (void)mini_os_schedule_preempt();
             err = MINI_OS_OK;
             break;
         }
@@ -296,29 +308,29 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
         }
         /* Park atomically under IRQ lock; recompute remaining ticks on retry to keep
          * total timeout exact if another receiver consumed the message first. */
-        if (timeout_tick != MINI_OS_WAIT_FOREVER)
         {
-            mini_os_uint32_t remain = mini_os_tick_until(deadline);
+            void*          aux = (mini_os_obj_is_heap_owned(&queue->obj) != MINI_OS_FALSE) ? queue->msg_base : MINI_OS_NULL;
+            mini_os_tick_t wait_ticks = timeout_tick;
 
-            if (remain == 0u)
+            if (timeout_tick != MINI_OS_WAIT_FOREVER)
             {
-                mini_os_irq_restore(irq);
-                err = MINI_OS_ERR_TIMEOUT;
-                break;
+                mini_os_uint32_t remain = mini_os_tick_until(deadline);
+
+                if (remain == 0u)
+                {
+                    mini_os_irq_restore(irq);
+                    err = MINI_OS_ERR_TIMEOUT;
+                    break;
+                }
+                wait_ticks = (mini_os_tick_t)remain;
             }
-            if (mini_os_sync_wait_park(&queue->receive_list, 0u, (mini_os_tick_t)remain, irq, &queue->obj, queue, sizeof(mini_os_queue_t)) != MINI_OS_OK)
-            {
-                err = MINI_OS_ERR_TIMEOUT;
+            err = mini_os_sync_wait_park_ex(&queue->receive_list, 0u, wait_ticks, irq, &queue->obj, queue, aux, sizeof(mini_os_queue_t), &ref_held);
+            if (err != MINI_OS_OK)
                 break;
-            }
-        }
-        else if (mini_os_sync_wait_park(&queue->receive_list, 0u, timeout_tick, irq, &queue->obj, queue, sizeof(mini_os_queue_t)) != MINI_OS_OK)
-        {
-            err = MINI_OS_ERR_TIMEOUT;
-            break;
         }
     }
-    mini_os_queue_release(queue);
+    if (ref_held != MINI_OS_FALSE)
+        mini_os_queue_release(queue);
     return err;
 }
 

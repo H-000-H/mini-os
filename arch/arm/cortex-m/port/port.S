@@ -86,7 +86,12 @@ mini_os_irq_restore:
     .thumb_func
     .type pendsv_handler, %function
 pendsv_handler:
+#if MINI_OS_IRQ_USE_BASEPRI
+    ldr     r0, =MINI_OS_IRQ_BASEPRI_THRESHOLD
+    msr     basepri, r0
+#else
     cpsid   i
+#endif
     mrs     r0, psp
 
     ldr     r2, =mini_os_current_thread
@@ -177,7 +182,12 @@ pendsv_handler:
 #else
     orr     lr, lr, #4
 #endif
+#if MINI_OS_IRQ_USE_BASEPRI
+    movs    r0, #0
+    msr     basepri, r0
+#else
     cpsie   i
+#endif
     bx      lr
 
 @ Launch the first thread via fake exception return onto PSP.
@@ -212,13 +222,15 @@ mini_os_start_first_thread:
     @ ARMv6-M lacks literal load to high regs; synthesize Thread/PSP EXC_RETURN in r0.
     movs    r0, #4
     rsbs    r0, r0, #0
-#else
-    ldr     lr, =MINI_OS_EXC_RETURN_THREAD_PSP
-#endif
     cpsie   i
-#if MINI_OS_ARCH == MINI_OS_ARCH_M0
     bx      r0
 #else
+    ldr     lr, =MINI_OS_EXC_RETURN_THREAD_PSP
+#if MINI_OS_IRQ_USE_BASEPRI
+    movs    r0, #0
+    msr     basepri, r0
+#endif
+    cpsie   i
     bx      lr
 #endif
 

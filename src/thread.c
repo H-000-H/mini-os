@@ -50,8 +50,7 @@ static void mini_os_thread_registry_remove(mini_os_thread_t* thread)
 /* Pend PendSV if outranked; trailing barrier makes the switch synchronous when unmasked. */
 static void mini_os_thread_reschedule_if_preempted(void)
 {
-    (void)mini_os_schedule_yield_isr();
-    mini_os_barrier();
+    (void)mini_os_schedule_preempt();
 }
 
 /* Atomically register and ready a thread; rolls back registry on failure. */
@@ -121,6 +120,9 @@ static mini_os_err_t mini_os_thread_init(mini_os_thread_t* thread, const char* n
     thread->err = MINI_OS_OK;
 
     thread->sp = mini_os_thread_stack_init((mini_os_uint8_t*)stack_buffer, stack_size, param);
+#if MINI_OS_STACK_OVERFLOW_CHECK
+    stack_buffer[0] = MINI_OS_STACK_MAGIC;
+#endif
     thread->round = 0;
     thread->resume_time = 0;
     thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
@@ -165,7 +167,6 @@ static mini_os_err_t mini_os_thread_init(mini_os_thread_t* thread, const char* n
     thread->dl_period = 0;
     thread->dl_throttled = MINI_OS_FALSE;
     thread->dl_job_done = MINI_OS_FALSE;
-    thread->dl_activation = MINI_OS_NULL;
     thread->dl_miss_count = 0u;
     thread->dl_finish_count = 0u;
     thread->dl_throttle_count = 0u;
@@ -183,16 +184,6 @@ static void mini_os_dl_thread_release(mini_os_thread_t* thread)
         return;
     mini_os_dl_bandwidth_release(thread->dl_run_time, (mini_os_tick_t)thread->dl_period);
     mini_os_dl_all_list_remove(thread);
-}
-
-/* Delete heap-owned DL activation semaphore if present. */
-static void mini_os_dl_activation_free(mini_os_thread_t* thread)
-{
-    if (thread != MINI_OS_NULL && thread->dl_activation != MINI_OS_NULL)
-    {
-        (void)mini_os_semaphore_delete(thread->dl_activation);
-        thread->dl_activation = MINI_OS_NULL;
-    }
 }
 
 /* Enforce Linux SCHED_DEADLINE invariant: 0 < runtime <= deadline <= period. */
@@ -311,10 +302,6 @@ MINI_OS_NO_RETURN void mini_os_thread_exit(void* retval)
     if (cleanup != MINI_OS_NULL)
         cleanup(thread->thread_cleanup_arg);
 
-#if MINI_OS_THREAD_DEADLINE
-    mini_os_dl_activation_free(thread);
-#endif
-
     irq = mini_os_irq_save();
 
     (void)mini_os_mutex_kill_held(thread);
@@ -376,7 +363,11 @@ mini_os_err_t mini_os_thread_suspend(mini_os_thread_t* thread)
             mini_os_list_remove(&thread->wait_node);
             thread->wait_list = MINI_OS_NULL;
             thread->wait_mutex = MINI_OS_NULL;
-            thread->wait_status = MINI_OS_FALSE;
+            thread->wait_status = MINI_OS_SYNC_WAKE_TIMEOUT;
+#if MINI_OS_EVENT
+            thread->wait_mask = 0u;
+#endif
+            mini_os_sync_wait_ref_suspend_release(thread);
             if (waited != MINI_OS_NULL && waited->owner != MINI_OS_NULL)
             {
                 (void)mini_os_mutex_priority_recompute(waited->owner);
@@ -489,6 +480,9 @@ static void mini_os_thread_unlink_blocked(mini_os_thread_t* thread)
         mini_os_list_remove(&thread->wait_node);
         thread->wait_list = MINI_OS_NULL;
         thread->wait_mutex = MINI_OS_NULL;
+#if MINI_OS_EVENT
+        thread->wait_mask = 0u;
+#endif
         if (waited != MINI_OS_NULL && waited->owner != MINI_OS_NULL)
         {
             (void)mini_os_mutex_priority_recompute(waited->owner);
@@ -527,9 +521,6 @@ static mini_os_bool_t mini_os_thread_teardown_live(mini_os_thread_t* thread)
 mini_os_err_t mini_os_thread_delete(mini_os_thread_t* thread)
 {
     mini_os_semaphore_t* join_sem;
-#if MINI_OS_THREAD_DEADLINE
-    mini_os_semaphore_t* dl_sem = MINI_OS_NULL;
-#endif
     mini_os_bool_t       woken;
     mini_os_irq_t        irq;
     mini_os_err_t        err;
@@ -551,8 +542,6 @@ mini_os_err_t mini_os_thread_delete(mini_os_thread_t* thread)
     }
     woken = mini_os_thread_teardown_live(thread);
 #if MINI_OS_THREAD_DEADLINE
-    dl_sem = thread->dl_activation;
-    thread->dl_activation = MINI_OS_NULL;
     mini_os_dl_thread_release(thread);
 #endif
     mini_os_thread_registry_remove(thread);
@@ -561,10 +550,6 @@ mini_os_err_t mini_os_thread_delete(mini_os_thread_t* thread)
 
     if (join_sem != MINI_OS_NULL)
         (void)mini_os_semaphore_delete(join_sem);
-#if MINI_OS_THREAD_DEADLINE
-    if (dl_sem != MINI_OS_NULL)
-        (void)mini_os_semaphore_delete(dl_sem);
-#endif
     mini_os_free(thread->stack_addr);
     mini_os_free(thread);
     if (woken != MINI_OS_FALSE)
@@ -590,9 +575,6 @@ mini_os_thread_t* mini_os_thread_create_static(const char* name, mini_os_uint32_
 mini_os_err_t mini_os_thread_delete_static(mini_os_thread_t* thread, mini_os_uint32_t* stack_buffer, mini_os_thread_t* task_buffer)
 {
     mini_os_semaphore_t* join_sem = MINI_OS_NULL;
-#if MINI_OS_THREAD_DEADLINE
-    mini_os_semaphore_t* dl_sem = MINI_OS_NULL;
-#endif
     mini_os_size_t       stack_size;
     mini_os_bool_t       woken = MINI_OS_FALSE;
     mini_os_irq_t        irq;
@@ -625,8 +607,6 @@ mini_os_err_t mini_os_thread_delete_static(mini_os_thread_t* thread, mini_os_uin
     {
         woken = mini_os_thread_teardown_live(thread);
 #if MINI_OS_THREAD_DEADLINE
-        dl_sem = thread->dl_activation;
-        thread->dl_activation = MINI_OS_NULL;
         mini_os_dl_thread_release(thread);
 #endif
         mini_os_thread_registry_remove(thread);
@@ -640,10 +620,6 @@ mini_os_err_t mini_os_thread_delete_static(mini_os_thread_t* thread, mini_os_uin
 
     if (join_sem != MINI_OS_NULL)
         (void)mini_os_semaphore_delete(join_sem);
-#if MINI_OS_THREAD_DEADLINE
-    if (dl_sem != MINI_OS_NULL)
-        (void)mini_os_semaphore_delete(dl_sem);
-#endif
     MINI_OS_MEMSET(task_buffer, 0, sizeof(mini_os_thread_t));
     MINI_OS_MEMSET(stack_buffer, 0, stack_size);
     if (woken != MINI_OS_FALSE)
@@ -1049,16 +1025,8 @@ mini_os_thread_t* mini_os_deadline_thread_create(const char* name, mini_os_uint3
         mini_os_free(thread);
         return MINI_OS_NULL;
     }
-    thread->dl_activation = mini_os_semaphore_create(MINI_OS_NULL, 1u, 0u);
-    if (thread->dl_activation == MINI_OS_NULL)
-    {
-        mini_os_free(stack);
-        mini_os_free(thread);
-        return MINI_OS_NULL;
-    }
     if (mini_os_deadline_thread_init(thread, runtime, deadline, period) != MINI_OS_OK)
     {
-        mini_os_dl_activation_free(thread);
         mini_os_free(stack);
         mini_os_free(thread);
         return MINI_OS_NULL;
@@ -1070,7 +1038,6 @@ mini_os_thread_t* mini_os_deadline_thread_create(const char* name, mini_os_uint3
         if (mini_os_dl_bandwidth_reserve(runtime, period) != MINI_OS_OK)
         {
             mini_os_irq_restore(irq);
-            mini_os_dl_activation_free(thread);
             mini_os_free(stack);
             mini_os_free(thread);
             return MINI_OS_NULL;
@@ -1081,7 +1048,6 @@ mini_os_thread_t* mini_os_deadline_thread_create(const char* name, mini_os_uint3
             mini_os_thread_registry_remove(thread);
             mini_os_dl_bandwidth_release(runtime, period);
             mini_os_irq_restore(irq);
-            mini_os_dl_activation_free(thread);
             mini_os_free(stack);
             mini_os_free(thread);
             return MINI_OS_NULL;
@@ -1103,22 +1069,14 @@ mini_os_thread_t* mini_os_deadline_thread_create_static(const char* name, mini_o
     stack_size &= ~(mini_os_uint32_t)(MINI_OS_STACK_ALIGN_SIZE - 1u);
     if (mini_os_thread_init(task_buffer, name, stack_size, MINI_OS_DL_THREAD_PRIORITY, entry, parameter, stack_buffer) != MINI_OS_OK)
         return MINI_OS_NULL;
-    /* dl_activation is heap-allocated even for static DL threads. */
-    task_buffer->dl_activation = mini_os_semaphore_create(MINI_OS_NULL, 1u, 0u);
-    if (task_buffer->dl_activation == MINI_OS_NULL)
-        return MINI_OS_NULL;
     if (mini_os_deadline_thread_init(task_buffer, runtime, deadline, period) != MINI_OS_OK)
-    {
-        mini_os_dl_activation_free(task_buffer);
         return MINI_OS_NULL;
-    }
     {
         mini_os_irq_t irq = mini_os_irq_save();
 
         if (mini_os_dl_bandwidth_reserve(runtime, period) != MINI_OS_OK)
         {
             mini_os_irq_restore(irq);
-            mini_os_dl_activation_free(task_buffer);
             return MINI_OS_NULL;
         }
         mini_os_thread_registry_add(task_buffer);
@@ -1127,7 +1085,6 @@ mini_os_thread_t* mini_os_deadline_thread_create_static(const char* name, mini_o
             mini_os_thread_registry_remove(task_buffer);
             mini_os_dl_bandwidth_release(runtime, period);
             mini_os_irq_restore(irq);
-            mini_os_dl_activation_free(task_buffer);
             return MINI_OS_NULL;
         }
         mini_os_dl_all_list_add(task_buffer);
@@ -1300,6 +1257,51 @@ mini_os_err_t mini_os_thread_get_timeslice(mini_os_thread_t* thread, mini_os_tic
     return MINI_OS_OK;
 }
 #endif
+
+#if MINI_OS_STACK_OVERFLOW_CHECK
+void mini_os_thread_stacks_check(void)
+{
+    mini_os_irq_t   irq = mini_os_irq_save();
+    mini_os_uint32_t i;
+
+    for (i = 0u; i < (mini_os_uint32_t)MINI_OS_PRIORITY; i++)
+    {
+        mini_os_list_t* node;
+
+        for (node = g_ready_running_list[i].next; node != &g_ready_running_list[i]; node = node->next)
+        {
+            mini_os_thread_t* t = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+            if (t->stack_addr != MINI_OS_NULL && *(volatile mini_os_uint32_t*)t->stack_addr != MINI_OS_STACK_MAGIC)
+            {
+                for (;;)
+                {
+                }
+            }
+        }
+    }
+#if MINI_OS_FIND_BY_NAME
+    if (g_threads_list.next != MINI_OS_NULL)
+    {
+        mini_os_list_t* node;
+
+        for (node = g_threads_list.next; node != &g_threads_list; node = node->next)
+        {
+            mini_os_thread_t* t = mini_os_container_of(node, mini_os_thread_t, g_list_node);
+
+            if (t->state != MINI_OS_THREAD_STATE_TERMINATED && t->state != MINI_OS_THREAD_STATE_INVALID &&
+                t->stack_addr != MINI_OS_NULL && *(volatile mini_os_uint32_t*)t->stack_addr != MINI_OS_STACK_MAGIC)
+            {
+                for (;;)
+                {
+                }
+            }
+        }
+    }
+#endif
+    mini_os_irq_restore(irq);
+}
+#endif /* MINI_OS_STACK_OVERFLOW_CHECK */
 
 MINI_OS_WEAK mini_os_err_t mini_os_thread_idle_hook(idle_hook_t hook, void* param)
 {

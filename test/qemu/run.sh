@@ -1,28 +1,22 @@
 #!/bin/sh
-# Build + run the kernel tests on QEMU, streaming output as it happens.
-#   ./run.sh             all phases
-#   ./run.sh 05 11       only those phases
-#   ./run.sh --list      show the phase list
+# Build and run the mini-os kernel test suite on QEMU (Cortex-M7).
+# Usage:
+#   ./run.sh             run all phases
+#   ./run.sh 00 04       run selected phases only
+#   ./run.sh --list      list available phases
 set -e
 cd "$(dirname "$0")"
 
 if [ "$1" = "--list" ]; then
     cat <<'MSG'
-00  basics: tick/delay, sem, queue, mutex, PI, event, timer, heap, churn, wrap, FPU, cache
-01  functional smoke
-02  boundary (heap/queue/sem limits, recursive lock)
-03  mini-os specific (PI, foreign unlock, kill)
-04  vs FreeRTOS (delete held lock, suspend, absolute delay)
-05  stress (6 threads x 120, churn)
-06  lifecycle / leak
-07  uncovered (binary sem, static create, registry, spinlock)
-08  ISR variants, static variants, kill paths, fragmentation
-09  time slice, EDF, memory pool
-10  API boundary, event semantics, object pool, heap random, PI chain
-11  abuse (over-give, bad unlock, mass create/delete, event/timer churn)
-12  priority preempt, SOFT timer, delete semantics, cleanup
-13  DEADLINE throttle/miss/finish, tick wrap
-14  unified event bitmap (OR/WHOLE, snapshot take, give/take aliases, registered cache, ISR, kill)
+00  port, cache, spinlock & memory
+01  thread lifecycle & scheduler
+02  time wheel, EDF & SCHED_DEADLINE
+03  counting & binary semaphore
+04  mutex & priority inheritance
+05  message queue
+06  event bitmap
+07  timer & concurrency stress
 MSG
     exit 0
 fi
@@ -30,7 +24,7 @@ fi
 SEL=""
 for a in "$@"; do
     case "$a" in
-        [0-9]|0[0-9]|1[0-9]) SEL="${SEL:+$SEL;}$(printf '%02d' "$a")" ;;
+        [0-7]|0[0-7]) SEL="${SEL:+$SEL,}$(printf '%02d' "$a")" ;;
         *) echo "unknown phase: $a (use --list)"; exit 2 ;;
     esac
 done
@@ -54,4 +48,5 @@ wait $QPID || true
 if grep -q 'RESULT: .* 0 fail' "$LOG"; then
     rm -f "$LOG"; exit 0
 fi
+rm -f "$LOG"
 echo "FAILED"; exit 1

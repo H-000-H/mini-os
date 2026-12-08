@@ -35,11 +35,25 @@ static mini_os_bool_t mini_os_semaphore_wake_one(mini_os_semaphore_t* semaphore)
     return MINI_OS_TRUE;
 }
 
-/* Drain parked takers on destroy. DEAD wakes return OK from park so take() re-checks
- * destroyed state; TIMEOUT wakes fail directly in park. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_semaphore_kill_waiters(mini_os_semaphore_t* semaphore)
+/* Drain parked takers on destroy; settle static refs upfront so delete_static zeroes immediately. Caller holds IRQ lock. */
+static mini_os_bool_t mini_os_semaphore_kill_waiters(mini_os_semaphore_t* semaphore, mini_os_bool_t is_static)
 {
-    return mini_os_sync_wake_all(&semaphore->wait_list, (mini_os_obj_kill_error(&semaphore->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_TRUE : MINI_OS_FALSE);
+    mini_os_list_t* node;
+    mini_os_list_t* next;
+    mini_os_bool_t  woken = MINI_OS_FALSE;
+    mini_os_bool_t  wake_code = (mini_os_obj_kill_error(&semaphore->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
+
+    for (node = semaphore->wait_list.next; node != &semaphore->wait_list; node = next)
+    {
+        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
+
+        next = node->next;
+        if (is_static != MINI_OS_FALSE)
+            mini_os_sync_wait_ref_detach(thread, &semaphore->obj);
+        mini_os_sync_wake_thread(thread, wake_code);
+        woken = MINI_OS_TRUE;
+    }
+    return woken;
 }
 
 /* Initialize descriptor fields and link into the name registry if enabled. */
@@ -182,7 +196,7 @@ static mini_os_err_t mini_os_semaphore_delete_common(mini_os_semaphore_t* semaph
             mini_os_irq_restore(irq);
             return MINI_OS_ERR_REJECT;
         }
-        killed = mini_os_semaphore_kill_waiters(semaphore);
+        killed = mini_os_semaphore_kill_waiters(semaphore, is_static);
     }
 #if MINI_OS_FIND_BY_NAME
     mini_os_list_remove(&semaphore->g_list_node);
@@ -191,7 +205,7 @@ static mini_os_err_t mini_os_semaphore_delete_common(mini_os_semaphore_t* semaph
     mini_os_irq_restore(irq);
 
     if (killed != MINI_OS_FALSE)
-        (void)mini_os_schedule_yield();
+        (void)mini_os_schedule_preempt();
     return MINI_OS_OK;
 }
 
@@ -223,9 +237,9 @@ mini_os_err_t mini_os_semaphore_get_count(mini_os_semaphore_t* semaphore, mini_o
 
 mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tick_t timeout_tick)
 {
-    mini_os_err_t err;
-    mini_os_err_t parked;
-    mini_os_irq_t irq;
+    mini_os_err_t  err;
+    mini_os_bool_t ref_held = MINI_OS_TRUE;
+    mini_os_irq_t  irq;
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
@@ -253,18 +267,10 @@ mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tic
     else
     {
         /* Park atomically under IRQ lock; give() hands the unit directly so count is untouched. */
-        parked = mini_os_sync_wait_park(&semaphore->wait_list, 0u, timeout_tick, irq, &semaphore->obj, semaphore, sizeof(mini_os_semaphore_t));
-        /* Kill-delete wakes with OK so we can distinguish object destruction from a timeout. */
-        if (parked == MINI_OS_OK && mini_os_obj_is_destroyed(&semaphore->obj) != MINI_OS_FALSE)
-        {
-            err = MINI_OS_ERR_DEAD;
-        }
-        else
-        {
-            err = parked;
-        }
+        err = mini_os_sync_wait_park_ex(&semaphore->wait_list, 0u, timeout_tick, irq, &semaphore->obj, semaphore, MINI_OS_NULL, sizeof(mini_os_semaphore_t), &ref_held);
     }
-    mini_os_obj_release(&semaphore->obj, semaphore, sizeof(mini_os_semaphore_t));
+    if (ref_held != MINI_OS_FALSE)
+        mini_os_obj_release(&semaphore->obj, semaphore, sizeof(mini_os_semaphore_t));
     return err;
 }
 
@@ -283,7 +289,7 @@ mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
     if (woken != MINI_OS_FALSE)
     {
         mini_os_irq_restore(irq);
-        (void)mini_os_schedule_yield();
+        (void)mini_os_schedule_preempt();
         return MINI_OS_OK;
     }
     if (semaphore->count >= semaphore->max_count)
@@ -324,17 +330,27 @@ mini_os_err_t mini_os_semaphore_give_isr(mini_os_semaphore_t* semaphore)
 #if MINI_OS_FIND_BY_NAME
 mini_os_semaphore_t* mini_os_semaphore_find_by_name(const char* name)
 {
-    mini_os_list_t* node;
+    mini_os_semaphore_t* found = MINI_OS_NULL;
+    mini_os_list_t*      node;
+    mini_os_irq_t        irq;
 
     if (name == MINI_OS_NULL)
         return MINI_OS_NULL;
-    for (node = g_semaphore_list.next; node != &g_semaphore_list; node = node->next)
+    irq = mini_os_irq_save();
+    if (g_semaphore_list.next != MINI_OS_NULL)
     {
-        mini_os_semaphore_t* semaphore = mini_os_container_of(node, mini_os_semaphore_t, g_list_node);
+        for (node = g_semaphore_list.next; node != &g_semaphore_list; node = node->next)
+        {
+            mini_os_semaphore_t* semaphore = mini_os_container_of(node, mini_os_semaphore_t, g_list_node);
 
-        if (MINI_OS_STRCMP(semaphore->name, name) == 0)
-            return semaphore;
+            if (MINI_OS_STRCMP(semaphore->name, name) == 0)
+            {
+                found = semaphore;
+                break;
+            }
+        }
     }
-    return MINI_OS_NULL;
+    mini_os_irq_restore(irq);
+    return found;
 }
 #endif

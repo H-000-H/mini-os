@@ -66,6 +66,13 @@ mini_os_err_t mini_os_schedule_yield(void);
 mini_os_err_t mini_os_schedule_yield_isr(void);
 
 /**
+ * @brief Trigger a synchronous context switch from thread context only if a higher-ranked thread is ready
+ * @return MINI_OS_OK
+ * @note Used after waking waiters so signaling a lower/equal-priority waiter never rotates same-priority peers.
+ */
+mini_os_err_t mini_os_schedule_preempt(void);
+
+/**
  * @brief Block the current thread in the time wheel for ticks (> 0)
  * @param[in] ticks Delay in ticks (0 or non-thread context returns immediately)
  */
@@ -110,6 +117,11 @@ mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ti
  */
 mini_os_uint32_t mini_os_wheel_remain(mini_os_thread_t* thread);
 
+/** Wake status codes stored in mini_os_thread_t::wait_status */
+#define MINI_OS_SYNC_WAKE_OK ((mini_os_bool_t)1)
+#define MINI_OS_SYNC_WAKE_TIMEOUT ((mini_os_bool_t)0)
+#define MINI_OS_SYNC_WAKE_DEAD ((mini_os_bool_t) - 1)
+
 /**
  * @brief Atomically park the running thread on a sync wait list (and optional wheel timeout)
  * @param[in] wait_list Sync-object wait list
@@ -119,10 +131,14 @@ mini_os_uint32_t mini_os_wheel_remain(mini_os_thread_t* thread);
  * @param[in] wait_obj Acquired sync object tracked for cleanup if thread is deleted while parked
  * @param[in] wait_storage Backing storage passed to mini_os_obj_release() on forced drop
  * @param[in] wait_size Descriptor size passed to mini_os_obj_release() on forced drop
- * @return MINI_OS_OK if woken by event, MINI_OS_ERR_TIMEOUT on timeout/cancel, MINI_OS_ERR_INVAL on bad args
+ * @return MINI_OS_OK if woken by event, MINI_OS_ERR_TIMEOUT on timeout/cancel, MINI_OS_ERR_DEAD on kill, MINI_OS_ERR_INVAL on bad args
  * @note Thread context only. Caller still releases wait_obj normally after this function returns.
  */
 mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t wait_mask, mini_os_tick_t timeout_tick, mini_os_irq_t irq_level, mini_os_obj_t* wait_obj, void* wait_storage, mini_os_size_t wait_size);
+
+/** @brief Extended sync_wait_park tracking optional auxiliary heap buffer and reporting whether caller still holds wait_obj reference. */
+mini_os_err_t mini_os_sync_wait_park_ex(mini_os_list_t* wait_list, mini_os_uint32_t wait_mask, mini_os_tick_t timeout_tick, mini_os_irq_t irq_level, mini_os_obj_t* wait_obj, void* wait_storage, void* wait_aux_free, mini_os_size_t wait_size,
+                                        mini_os_bool_t* out_ref_held);
 
 /**
  * @brief Record an acquired sync-object reference on a TCB about to park
@@ -133,13 +149,21 @@ mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t
  * @note Caller must hold the IRQ lock.
  */
 void mini_os_sync_wait_ref_push(mini_os_thread_t* thread, mini_os_obj_t* obj, void* storage, mini_os_size_t size);
+void mini_os_sync_wait_ref_push_ex(mini_os_thread_t* thread, mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size);
 
 /**
  * @brief Pop the most recent in-flight sync-object reference after unparking
  * @param[in,out] thread Unparked thread
+ * @return MINI_OS_TRUE if caller still holds the reference; MINI_OS_FALSE if already settled by suspend/delete_static
  * @note Caller must hold the IRQ lock; does not call mini_os_obj_release().
  */
-void mini_os_sync_wait_ref_pop(mini_os_thread_t* thread);
+mini_os_bool_t mini_os_sync_wait_ref_pop(mini_os_thread_t* thread);
+
+/** @brief Settle a specific parked object's reference synchronously during static object kill-destroy (caller holds IRQ lock). */
+void mini_os_sync_wait_ref_detach(mini_os_thread_t* thread, mini_os_obj_t* obj);
+
+/** @brief Release all in-flight sync-object references of a thread whose wait is canceled by suspend, keeping stack slots aligned (caller holds IRQ lock). */
+void mini_os_sync_wait_ref_suspend_release(mini_os_thread_t* thread);
 
 /**
  * @brief Release all recorded in-flight sync-object references of a thread being deleted

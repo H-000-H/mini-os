@@ -1,0 +1,28 @@
+[default_config]
+assembler = "gas"
+instruction_set = "arm"
+
+[opts]
+compiler = "arm-none-eabi-gcc"
+diagnostics = false
+default_diagnostics = false
+
+[[project]]
+path = "arch/arm"
+assembler = "gas"
+instruction_set = "arm"
+
+[project.opts]
+compiler = "arm-none-eabi-gcc"
+diagnostics = false
+default_diagnostics = false
+
+[[project]]
+path = "arch/risc-v"
+assembler = "gas"
+instruction_set = "riscv"
+
+[project.opts]
+compiler = "clang"
+diagnostics = false
+default_diagnostics = false

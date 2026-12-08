@@ -1,100 +1,79 @@
-/* Runner: boot the kernel, then run every phase in order and print a summary. */
-
+/* Kernel test runner: boots mini-os and executes modular subsystem test phases. */
 #include "tst.h"
-
-void t00_run(void);
-void t01_run(void);
-void t02_run(void);
-void t03_run(void);
-void t04_run(void);
-void t05_run(void);
-void t06_run(void);
-void t07_run(void);
-void t08_run(void);
-void t09_run(void);
-void t10_run(void);
-void t11_run(void);
-void t12_run(void);
-void t13_run(void);
-void t14_run(void);
 
 int g_pass;
 int g_fail;
 
-/* phase selection: TEST_PHASES is "00,05,11" or empty for all */
 #ifndef TEST_PHASES
 #define TEST_PHASES ""
 #endif
 
-static int want(unsigned idx)
+typedef struct
 {
-    char        code[3];
+    const char* name;
+    void (*run)(void);
+} test_phase_t;
+
+static const test_phase_t k_phases[] = {
+    {"port, cache, spinlock & memory", t00_port_and_memory},
+    {"thread lifecycle & scheduler", t01_thread_and_sched},
+    {"time wheel, EDF & SCHED_DEADLINE", t02_time_and_deadline},
+    {"counting & binary semaphore", t03_semaphore},
+    {"mutex & priority inheritance", t04_mutex},
+    {"message queue", t05_queue},
+    {"event bitmap", t06_event},
+    {"timer & concurrency stress", t07_timer_and_stress},
+};
+
+static int is_delim(char c) { return c == ',' || c == ';' || c == ' '; }
+
+static int phase_selected(unsigned idx)
+{
     const char* sel = TEST_PHASES;
-    char        buf[256];
+    char        code[3];
     const char* p;
-    size_t      n = 0;
 
     if (sel[0] == '\0')
-        return 1; /* empty = run everything */
+        return 1;
 
-    code[0] = (char)('0' + idx / 10u);
-    code[1] = (char)('0' + idx % 10u);
+    code[0] = (char)('0' + (idx / 10u) % 10u);
+    code[1] = (char)('0' + (idx % 10u));
     code[2] = '\0';
 
-    while (*sel && n < sizeof(buf) - 1)
-        buf[n++] = *sel++;
-    buf[n] = '\0';
-
-    for (p = buf; (p = strstr(p, code)) != NULL; p += 2)
-        if ((p == buf || p[-1] == ',') && (p[2] == '\0' || p[2] == ','))
+    for (p = sel; (p = strstr(p, code)) != NULL; p += 2)
+    {
+        if ((p == sel || is_delim(p[-1])) && (p[2] == '\0' || is_delim(p[2])))
             return 1;
+    }
     return 0;
 }
 
-static const char* const k_names[15] = {
-    "basics/Fpu/cache", "functional", "boundary", "mini-os specific", "vs FreeRTOS", "stress", "lifecycle", "uncovered", "isr/static/kill", "timeslice/edf/pool", "api boundary", "abuse", "remaining", "deadline/wrap", "event bitmap",
-};
-
-#define RUN(idx, fn)                                                                                                                                                                                                                                     \
-    do                                                                                                                                                                                                                                                   \
-    {                                                                                                                                                                                                                                                    \
-        if (want(idx))                                                                                                                                                                                                                                   \
-        {                                                                                                                                                                                                                                                \
-            printf("\n== phase %02u: %s\n", idx, k_names[idx]);                                                                                                                                                                                          \
-            fn();                                                                                                                                                                                                                                        \
-        }                                                                                                                                                                                                                                                \
-        else                                                                                                                                                                                                                                             \
-        {                                                                                                                                                                                                                                                \
-            printf("-- phase %02u skipped (%s)\n", idx, k_names[idx]);                                                                                                                                                                                   \
-        }                                                                                                                                                                                                                                                \
-    } while (0)
-
 static void runner(void* param)
 {
+    const unsigned count = (unsigned)(sizeof(k_phases) / sizeof(k_phases[0]));
+    uint32_t       t0 = tst_now_tick();
+
     (void)param;
-
     printf("\n=== mini-os kernel test suite (QEMU mps2-an500, Cortex-M7) ===\n");
-
     printf("phases: %s\n", TEST_PHASES[0] ? TEST_PHASES : "all");
 
-    RUN(0, t00_run);
-    RUN(1, t01_run);
-    RUN(2, t02_run);
-    RUN(3, t03_run);
-    RUN(4, t04_run);
-    RUN(5, t05_run);
-    RUN(6, t06_run);
-    RUN(7, t07_run);
-    RUN(8, t08_run);
-    RUN(9, t09_run);
-    RUN(10, t10_run);
-    RUN(11, t11_run);
-    RUN(12, t12_run);
-    RUN(13, t13_run);
-    RUN(14, t14_run);
+    for (unsigned i = 0; i < count; i++)
+    {
+        if (phase_selected(i))
+        {
+            printf("\n== [%02u] %s\n", i, k_phases[i].name);
+            k_phases[i].run();
+        }
+        else
+        {
+            printf("-- [%02u] skipped (%s)\n", i, k_phases[i].name);
+        }
+    }
 
-    printf("\nRESULT: %d pass, %d fail\n", g_pass, g_fail);
-    /* Exit QEMU cleanly via ARM semihosting SYS_EXIT (0x18, ADP_Stopped_ApplicationExit). */
+    printf("\nRESULT: %d pass, %d fail (%u ticks)\n",
+           g_pass, g_fail, (unsigned)(tst_now_tick() - t0));
+
+    /* Exit QEMU cleanly via ARM semihosting SYS_EXIT (0x18). */
     {
         register uint32_t r0 __asm("r0") = 0x18u;
         register uint32_t r1 __asm("r1") = (g_fail == 0) ? 0x20026u : 1u;

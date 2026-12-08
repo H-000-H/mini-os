@@ -104,8 +104,13 @@ static mini_os_err_t timer_init(mini_os_timer_t* timer, const char* name, mini_o
     mini_os_obj_init(&timer->obj, heap_owned);
     mini_os_list_init(&timer->list_node);
 #if MINI_OS_FIND_BY_NAME
-    mini_os_list_init(&timer->list_name_node);
-    mini_os_list_tail(&timer->list_name_node, &s_mini_os_timer_list);
+    {
+        mini_os_irq_t irq = mini_os_irq_save();
+
+        mini_os_list_init(&timer->list_name_node);
+        mini_os_list_tail(&timer->list_name_node, &s_mini_os_timer_list);
+        mini_os_irq_restore(irq);
+    }
 #endif
     return MINI_OS_OK;
 }
@@ -186,9 +191,22 @@ static void mini_os_timer_thread_entry(void* param)
  * initialized yet when pre-main constructors run). */
 static void timer_thread_ensure(void)
 {
+    mini_os_irq_t irq = mini_os_irq_save();
+
     if (s_timer_thread != MINI_OS_NULL)
+    {
+        mini_os_irq_restore(irq);
         return;
-    s_timer_thread = mini_os_thread_create_static(MINI_OS_TIMER_THREAD_NAME, MINI_OS_TIMER_THREAD_STACK_SIZE, MINI_OS_TIMER_THREAD_PRIORITY, mini_os_timer_thread_entry, MINI_OS_NULL, s_timer_stack, &s_timer_tcb);
+    }
+    s_timer_thread = &s_timer_tcb;
+    mini_os_irq_restore(irq);
+
+    if (mini_os_thread_create_static(MINI_OS_TIMER_THREAD_NAME, MINI_OS_TIMER_THREAD_STACK_SIZE, MINI_OS_TIMER_THREAD_PRIORITY, mini_os_timer_thread_entry, MINI_OS_NULL, s_timer_stack, &s_timer_tcb) == MINI_OS_NULL)
+    {
+        irq = mini_os_irq_save();
+        s_timer_thread = MINI_OS_NULL;
+        mini_os_irq_restore(irq);
+    }
 }
 
 mini_os_err_t mini_os_timer_start(mini_os_timer_t* timer)
@@ -274,13 +292,17 @@ mini_os_err_t mini_os_timer_set_callback(mini_os_timer_t* timer, mini_os_timer_c
 
 void mini_os_timer_tick(void)
 {
+    mini_os_list_t   expired_hard;
     mini_os_list_t*  node;
     mini_os_list_t*  next;
     mini_os_timer_t* timer;
     mini_os_bool_t   wake = MINI_OS_FALSE;
 
+    mini_os_list_init(&expired_hard);
     s_timer_slot = (s_timer_slot + 1) & MINI_OS_TICK_WHEEL_MASK;
 
+    /* Phase 1: detach all due timers before running any user callback so callbacks
+     * stopping, deleting, or re-arming sibling timers in this slot cannot corrupt traversal. */
     for (node = s_timer_wheel[s_timer_slot].next; node != &s_timer_wheel[s_timer_slot]; node = next)
     {
         next = node->next;
@@ -299,14 +321,23 @@ void mini_os_timer_tick(void)
         }
         else
         {
-            /* Re-arm/deactivate BEFORE invoking callback: callback may stop or delete timer. */
-            if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
-                timer_wheel_insert(timer);
-            else
-                timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
-            if (timer->callback != MINI_OS_NULL)
-                timer->callback(timer->arg);
+            mini_os_list_tail(&timer->list_node, &expired_hard);
         }
+    }
+
+    /* Phase 2: pop from expired_hard head one by one; if a callback stops/deletes/re-arms
+     * another timer still queued in expired_hard, timer_unlink() safely removes it first. */
+    while (mini_os_list_is_empty(&expired_hard) == MINI_OS_FALSE)
+    {
+        node = expired_hard.next;
+        timer = mini_os_container_of(node, mini_os_timer_t, list_node);
+        mini_os_list_remove(node);
+        if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
+            timer_wheel_insert(timer);
+        else
+            timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
+        if (timer->callback != MINI_OS_NULL)
+            timer->callback(timer->arg);
     }
 
     if (wake != MINI_OS_FALSE)

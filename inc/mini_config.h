@@ -62,14 +62,14 @@
 
 #define MINI_OS_IDLE_THREAD_NAME "idle_thread"
 
-/* Constructor priorities (0..100 reserved; hardware probes run before kernel init). */
+/* Constructor priorities (0..100 reserved by GCC/Clang; hardware probes run before kernel init). */
+#define MINI_OS_FPU_ENABLE_CONSTRUCTOR 101     /**< runs first before any FP instruction */
+#define MINI_OS_CPU_PROBE_CONSTRUCTOR 102      /**< fails fast on core mismatch */
+#define MINI_OS_STACK_SENTINEL_CONSTRUCTOR 103 /**< plants sentinel before threads init */
 #define MINI_OS_IDLE_THREAD_CONSTRUCTOR 105
 #define MINI_OS_FIND_BY_NAME_CONSTRUCTOR 110
 #define MINI_OS_SEMAPHORE_REGISTRY_CONSTRUCTOR 111
 #define MINI_OS_MUTEX_REGISTRY_CONSTRUCTOR 112
-#define MINI_OS_FPU_ENABLE_CONSTRUCTOR 100     /**< runs first before any FP instruction */
-#define MINI_OS_CPU_PROBE_CONSTRUCTOR 101      /**< fails fast on core mismatch */
-#define MINI_OS_STACK_SENTINEL_CONSTRUCTOR 102 /**< plants sentinel before threads init */
 #define MINI_OS_TIMER_DESTRUCTOR 113           /**< timer module init constructor priority */
 
 /**
@@ -104,8 +104,9 @@
 #define MINI_OS_TIMER 0
 #endif
 
-/* MSP stack-overflow check: plants MINI_OS_STACK_MAGIC at __mini_os_heap_end
- * (the heap/MSP boundary) and verifies it on every idle-loop pass. */
+/* MSP + per-thread PSP stack-overflow check: plants MINI_OS_STACK_MAGIC at
+ * __mini_os_heap_end (the heap/MSP boundary) and at the lowest word of every
+ * thread stack, verifying them on context switch and every idle-loop pass. */
 #ifdef CONFIG_MINI_OS_STACK_OVERFLOW_CHECK
 #define MINI_OS_STACK_OVERFLOW_CHECK CONFIG_MINI_OS_STACK_OVERFLOW_CHECK
 #elif defined(MINI_OS_STACK_OVERFLOW_CHECK)

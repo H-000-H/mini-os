@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-# Standalone mini-os kernel tests on QEMU mps2-an385 (Cortex-M3).
-# No mini-tree, no vendor SDK: only lib/mini-os sources + this board layer.
-
+# Standalone mini-os kernel test suite on QEMU mps2-an500 (Cortex-M7).
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR arm)
@@ -16,13 +14,11 @@ set(CMAKE_ASM_COMPILER arm-none-eabi-gcc)
 project(mini_os_qemu C ASM)
 
 set(CPU_FLAGS "-mcpu=cortex-m7 -mthumb -mfloat-abi=hard -mfpu=fpv5-d16")
-set(CMAKE_C_FLAGS "${CPU_FLAGS} -Os -g -ffunction-sections -fdata-sections -fno-common")
+set(CMAKE_C_FLAGS "${CPU_FLAGS} -Os -g -Wall -Wextra -ffunction-sections -fdata-sections -fno-common")
 set(CMAKE_ASM_FLAGS "${CPU_FLAGS} -g")
 set(CMAKE_EXE_LINKER_FLAGS "${CPU_FLAGS} -T${CMAKE_CURRENT_LIST_DIR}/mps2_an500.ld -Wl,--gc-sections -Wl,-Map=mini_os_qemu.map --specs=nano.specs --specs=nosys.specs -nostartfiles -Wl,-e,Reset_Handler")
 
-# minimal feature set: everything the tests touch, no Kconfig involved
-# phase selection: -DTEST_PHASES="00;05" or empty (all). run.sh passes it.
-set(TEST_PHASES "" CACHE STRING "phases to run, e.g. 00;05;11 (empty = all)")
+set(TEST_PHASES "" CACHE STRING "Comma-separated phase IDs to run, e.g. 00,03,07 (empty = all)")
 
 add_definitions(
     -DMINI_OS_CPU_CLOCK_HZ=25000000
@@ -36,18 +32,24 @@ add_definitions(
     -DCONFIG_MINI_OS_THREAD_EDF=1
     -DCONFIG_MINI_OS_THREAD_DEADLINE=1
     -DCONFIG_MINI_OS_SPINLOCK=1
+    -DCONFIG_MINI_OS_LONG_TIME=1
+    -DCONFIG_MINI_OS_STACK_OVERFLOW_CHECK=1
     -DTEST_PHASES="${TEST_PHASES}"
 )
 
 include_directories(${MINI_OS_ROOT}/inc ${CMAKE_CURRENT_LIST_DIR})
 
-file(GLOB TEST_SRC "${CMAKE_CURRENT_LIST_DIR}/t*.c")
-
 add_executable(mini_os_qemu
     board.c
     main.c
-    fixtures.c
-    ${TEST_SRC}
+    t00_port_and_memory.c
+    t01_thread_and_sched.c
+    t02_time_and_deadline.c
+    t03_semaphore.c
+    t04_mutex.c
+    t05_queue.c
+    t06_event.c
+    t07_timer_and_stress.c
     ${MINI_OS_ROOT}/src/memory.c
     ${MINI_OS_ROOT}/src/queue.c
     ${MINI_OS_ROOT}/src/schedule.c

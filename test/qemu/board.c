@@ -1,4 +1,4 @@
-/* Minimal board layer for QEMU mps2-an385: vectors, reset, CMSDK UART console.
+/* Minimal board layer for QEMU mps2-an500 (Cortex-M7): vectors, reset, CMSDK UART console.
  * Only what the kernel tests need; no vendor SDK. */
 
 #include <stdint.h>

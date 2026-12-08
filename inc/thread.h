@@ -96,7 +96,6 @@ struct mini_os_thread
     mini_os_tick_t            dl_budget;                          /**< Remaining budget in current period (ticks) */
     mini_os_uint32_t          dl_budget_frac;                     /**< Sub-tick budget spent (1/2^20 tick units) */
     mini_os_tick_t            dl_period;                          /**< Replenishment period (ticks) */
-    struct mini_os_semaphore* dl_activation;                      /**< Per-task semaphore waited on in mini_os_deadline_job_finish() */
     mini_os_uint32_t          dl_miss_count;                      /**< Cumulative missed deadlines */
     mini_os_uint32_t          dl_finish_count;                    /**< Cumulative completed jobs */
     mini_os_uint32_t          dl_throttle_count;                  /**< Cumulative CBS budget exhaustions */
@@ -490,8 +489,7 @@ mini_os_thread_t* mini_os_deadline_thread_create(const char* name, mini_os_uint3
  * @param[in] task_buffer Caller-owned TCB storage
  * @return task_buffer on success, MINI_OS_NULL on invalid params, admission failure, or OOM
  * @note See mini_os_deadline_thread_create() for CBS/deadline semantics and mandatory
- *       mini_os_deadline_job_finish() usage. dl_activation is heap-allocated and freed
- *       on exit or mini_os_thread_delete_static().
+ *       mini_os_deadline_job_finish() usage. Uses zero heap memory.
  */
 mini_os_thread_t* mini_os_deadline_thread_create_static(const char* name, mini_os_uint32_t stack_size, mini_os_tick_t deadline, mini_os_tick_t period, mini_os_tick_t runtime, void (*entry)(void*), void* const parameter,
                                                         mini_os_uint32_t* stack_buffer, mini_os_thread_t* task_buffer);
@@ -534,7 +532,7 @@ mini_os_err_t mini_os_thread_get_dl_miss_count(mini_os_thread_t* thread, mini_os
  * @brief Complete the current DL job and block until the next period boundary
  * @return MINI_OS_OK on success, MINI_OS_ERR_INVAL if caller is not a DL thread
  * @note Thread context only. Invokes finish hook (and miss hook if already past deadline),
- *       then sleeps on dl_activation until the period boundary refills budget and advances deadline.
+ *       then sleeps in the time wheel until the period boundary refills budget and advances deadline.
  */
 mini_os_err_t mini_os_deadline_job_finish(void);
 

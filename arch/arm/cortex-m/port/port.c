@@ -75,19 +75,21 @@ static void mini_os_cpu_probe_ctor(void)
 
 #if MINI_OS_STACK_OVERFLOW_CHECK
 /* MSP stack `[__mini_os_heap_end, _estack)` grows down; `__mini_os_heap_end` is hit first. */
-extern mini_os_uint32_t __mini_os_heap_end;
+extern char __mini_os_heap_end[];
+extern void mini_os_thread_stacks_check(void);
 
 MINI_OS_CONSTRUCTOR(MINI_OS_STACK_SENTINEL_CONSTRUCTOR)
-static void mini_os_stack_sentinel_ctor(void) { __mini_os_heap_end = MINI_OS_STACK_MAGIC; }
+static void mini_os_stack_sentinel_ctor(void) { *(volatile mini_os_uint32_t*)(void*)__mini_os_heap_end = MINI_OS_STACK_MAGIC; }
 
 void mini_os_stack_overflow_check(void)
 {
-    if (__mini_os_heap_end != MINI_OS_STACK_MAGIC)
+    if (*(volatile mini_os_uint32_t*)(void*)__mini_os_heap_end != MINI_OS_STACK_MAGIC)
     {
         for (;;)
         {
         }
     }
+    mini_os_thread_stacks_check();
 }
 #endif /* MINI_OS_STACK_OVERFLOW_CHECK */
 
@@ -100,7 +102,7 @@ void mini_os_svc_set_callback(svc_call_back cb, void* arg)
 mini_os_uint8_t mini_os_svc_get_num(mini_os_uint32_t* frame)
 {
     mini_os_uint32_t pc = frame[6];                       /* Stacked PC = instruction after 2-byte Thumb SVC */
-    mini_os_uint8_t  num = *((mini_os_uint8_t*)(pc - 1)); /* [pc-2] = 0xDF opcode, [pc-1] = imm8 */
+    mini_os_uint8_t  num = *((mini_os_uint8_t*)(pc - 2)); /* Little-endian 0xDFxx: [pc-2] = imm8, [pc-1] = 0xDF */
     return num;
 }
 

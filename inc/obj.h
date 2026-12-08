@@ -37,6 +37,7 @@ typedef struct mini_os_wait_ref
 {
     mini_os_obj_t* obj;
     void*          storage;
+    void*          aux_free;
     mini_os_size_t size;
 } mini_os_wait_ref_t;
 
@@ -83,12 +84,23 @@ MINI_OS_STATIC_INLINE void mini_os_obj_enable_kill_reports_timeout(mini_os_obj_t
 }
 
 /** Reclaim descriptor storage (caller must hold IRQ lock; zeroes static storage). */
-MINI_OS_STATIC_INLINE void mini_os_obj_free_storage(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
+MINI_OS_STATIC_INLINE void mini_os_obj_free_storage_ex(mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size)
 {
     if (mini_os_obj_is_heap_owned(obj) != MINI_OS_FALSE)
+    {
+        if (aux_free != MINI_OS_NULL)
+            (void)mini_os_free(aux_free);
         (void)mini_os_free(storage);
+    }
     else
+    {
         MINI_OS_MEMSET(storage, 0, size);
+    }
+}
+
+MINI_OS_STATIC_INLINE void mini_os_obj_free_storage(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
+{
+    mini_os_obj_free_storage_ex(obj, storage, MINI_OS_NULL, size);
 }
 
 /** Acquire an in-flight reference; returns MINI_OS_ERR_REJECT once destroy is requested. */
@@ -105,8 +117,8 @@ MINI_OS_STATIC_INLINE mini_os_err_t mini_os_obj_acquire(mini_os_obj_t* obj)
     return err;
 }
 
-/** Drop an in-flight reference and reclaim storage if destroy is pending and ref hits 0. */
-MINI_OS_STATIC_INLINE void mini_os_obj_release(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
+/** Drop an in-flight reference and reclaim storage (plus optional heap aux buffer) if destroy is pending and ref hits 0. */
+MINI_OS_STATIC_INLINE void mini_os_obj_release_ex(mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size)
 {
     mini_os_irq_t  irq = mini_os_irq_save();
     mini_os_bool_t reclaim = MINI_OS_FALSE;
@@ -116,8 +128,13 @@ MINI_OS_STATIC_INLINE void mini_os_obj_release(mini_os_obj_t* obj, void* storage
     if (obj->obj_ref == 0u && mini_os_obj_is_destroyed(obj) != MINI_OS_FALSE)
         reclaim = MINI_OS_TRUE;
     if (reclaim != MINI_OS_FALSE)
-        mini_os_obj_free_storage(obj, storage, size);
+        mini_os_obj_free_storage_ex(obj, storage, aux_free, size);
     mini_os_irq_restore(irq);
+}
+
+MINI_OS_STATIC_INLINE void mini_os_obj_release(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
+{
+    mini_os_obj_release_ex(obj, storage, MINI_OS_NULL, size);
 }
 
 /**

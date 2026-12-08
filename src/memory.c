@@ -90,17 +90,21 @@ static mini_os_buffer_freelist_config_t* mini_os_memory_freelist_alloc(struct mi
 }
 
 /* Validate header magic/alignment (rejects double-free or corruption) and coalesce. */
-static void mini_os_memory_freelist_free(struct mini_os_memory* pool, void* ptr)
+static mini_os_bool_t mini_os_memory_freelist_free(struct mini_os_memory* pool, void* ptr)
 {
-    mini_os_buffer_freelist_config_t* blk = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)ptr - MINI_OS_MEMORY_HDR_SIZE);
+    mini_os_buffer_freelist_config_t* blk;
 
+    if (((mini_os_size_t)ptr & (MINI_OS_MEMORY_ALIGN_SIZE - 1u)) != 0u)
+        return MINI_OS_FALSE;
+    blk = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)ptr - MINI_OS_MEMORY_HDR_SIZE);
     if (blk->magic != MINI_OS_MEMORY_MAGIC_ALLOC)
-        return;
+        return MINI_OS_FALSE;
     if ((blk->size & (MINI_OS_MEMORY_ALIGN_SIZE - 1)) != 0)
-        return;
+        return MINI_OS_FALSE;
     blk->magic = MINI_OS_MEMORY_MAGIC_FREE;
     mini_os_list_init(&blk->node);
     mini_os_memory_freelist_merge(pool, blk);
+    return MINI_OS_TRUE;
 }
 
 /* Insert segment keeping `pool->segs` sorted by `len` ascending; returns 0 or -1 if full. */
@@ -392,8 +396,7 @@ mini_os_err_t mini_os_memory_free(mini_os_memory_t* pool, void* ptr)
     /* slab_ret == 0: outside slab zone -> try freelist; -1: misaligned slab ptr -> reject */
     if (freed == MINI_OS_FALSE && slab_ret == 0 && mini_os_memory_ptr_in_segments(pool, ptr) == MINI_OS_TRUE)
     {
-        mini_os_memory_freelist_free(pool, ptr);
-        freed = MINI_OS_TRUE;
+        freed = mini_os_memory_freelist_free(pool, ptr);
     }
     if (freed == MINI_OS_TRUE)
     {
@@ -498,18 +501,30 @@ static void mini_os_slab_static_zone_setup(void)
 static void* mini_os_slab_static_alloc(mini_os_size_t size)
 {
     mini_os_uint32_t cls = mini_os_slab_class_of(size);
+    mini_os_irq_t    irq;
+    void*            ptr;
 
     if (cls >= (mini_os_uint32_t)MINI_OS_SLAB_CLASS_COUNT)
         return MINI_OS_NULL;
-    return mini_os_slab_class_alloc(s_mini_os_slab_static_free, cls);
+    irq = mini_os_irq_save();
+    ptr = mini_os_slab_class_alloc(s_mini_os_slab_static_free, cls);
+    mini_os_irq_restore(irq);
+    return ptr;
 }
 
-static mini_os_int32_t mini_os_slab_static_free(void* ptr) { return mini_os_slab_zone_free(s_mini_os_slab_static_mem, MINI_OS_SLAB_STATIC_SIZE, s_mini_os_slab_static_free, ptr); }
+static mini_os_int32_t mini_os_slab_static_free(void* ptr)
+{
+    mini_os_irq_t   irq = mini_os_irq_save();
+    mini_os_int32_t ret = mini_os_slab_zone_free(s_mini_os_slab_static_mem, MINI_OS_SLAB_STATIC_SIZE, s_mini_os_slab_static_free, ptr);
+
+    mini_os_irq_restore(irq);
+    return ret;
+}
 
 #endif /* CONFIG_MINI_OS_SLAB_STATIC */
 
 #ifdef CONFIG_OPEN_SLAB
-MINI_OS_CONSTRUCTOR(101) mini_os_err_t mini_os_heap_validate(void)
+MINI_OS_CONSTRUCTOR(103) mini_os_err_t mini_os_heap_validate(void)
 {
     if ((mini_os_size_t)MINI_OS_HEAP_SIZE < ((mini_os_size_t)MINI_OS_SLAB_PAGE_SIZE * MINI_OS_SLAB_PROPORTION))
         return MINI_OS_ERR_NOMEM;
@@ -517,7 +532,7 @@ MINI_OS_CONSTRUCTOR(101) mini_os_err_t mini_os_heap_validate(void)
 }
 
 /* Pre-main guard: halt if linker heap cannot fit even one slab page. */
-MINI_OS_CONSTRUCTOR(101) static void mini_os_slab_validate_ctor(void)
+MINI_OS_CONSTRUCTOR(103) static void mini_os_slab_validate_ctor(void)
 {
     if (mini_os_heap_validate() != MINI_OS_OK)
     {
@@ -528,7 +543,7 @@ MINI_OS_CONSTRUCTOR(101) static void mini_os_slab_validate_ctor(void)
 }
 #endif /* CONFIG_OPEN_SLAB */
 
-#define MINI_OS_MEMORY_PRESTRUCTOR 102
+#define MINI_OS_MEMORY_PRESTRUCTOR 104
 
 /* Pre-main constructor: initialize static slab (if enabled) and linker-backed global heap. */
 MINI_OS_CONSTRUCTOR(MINI_OS_MEMORY_PRESTRUCTOR) static void mini_os_heap_init_ctor(void)
