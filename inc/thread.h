@@ -75,7 +75,11 @@ struct mini_os_thread
     void*                 stack_addr;                             /**< Stack buffer base */
     mini_os_uint32_t      stack_size;                             /**< Stack size in bytes */
     mini_os_err_t         err;                                    /**< Last error code */
+#if MINI_OS_TICK_WHEEL_OPT
+    mini_os_uint32_t      expire_tick;                            /**< Absolute wakeup tick in time wheel (wrap-safe two's-complement) */
+#else
     mini_os_uint32_t      round;                                  /**< Remaining full time-wheel revolutions */
+#endif
     mini_os_tick_t        resume_time;                            /**< Frozen delay ticks captured on suspend (0 if none) */
     mini_os_user_data_t   user_data;                              /**< Opaque user word */
     void (*thread_cleanup)(void*);                                /**< Optional hook invoked by mini_os_thread_exit() */

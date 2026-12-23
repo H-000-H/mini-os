@@ -223,6 +223,44 @@ mini_os_err_t mini_os_get_tick(mini_os_tick_t* tick);
  */
 mini_os_uint32_t mini_os_tick_until(mini_os_uint32_t deadline);
 
+#if MINI_OS_TICK_WHEEL_OPT
+/**
+ * @brief Fast modulo-31 helper for the 31-slot Mersenne prime (2^5 - 1) time wheel
+ * @param[in] x Unsigned 32-bit tick or slot offset
+ * @return x % 31u
+ * @note Uses O(1) subtraction for x < 62, pure shift-and-add Mersenne bit-folding on Cortex-M0
+ *       (avoiding 60-cycle software __aeabi_uidivmod), and reciprocal UMULL on M3/M4/M7.
+ */
+MINI_OS_STATIC_INLINE mini_os_uint32_t mini_os_wheel_mod31(mini_os_uint32_t x)
+{
+    if (x < 62u)
+        return (x >= 31u) ? (x - 31u) : x;
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
+    x = (x >> 15) + (x & 0x7FFFu);
+    x = (x >> 10) + (x & 0x3FFu);
+    x = (x >> 5) + (x & 0x1Fu);
+    x = (x >> 5) + (x & 0x1Fu);
+    return (x >= 31u) ? (x - 31u) : x;
+#else
+    return x % 31u;
+#endif
+}
+
+/**
+ * @brief Query ticks until the earliest scheduled kernel wakeup (thread wheel + timer wheel)
+ * @return Ticks until nearest expiration (0 if already due, MINI_OS_UINT32_MAX if no timed events)
+ * @note Designed for Tickless Idle entry before disabling periodic SysTick and arming LPTIM/RTC.
+ *       Uses nearest_expire cache with O(popcount(bitmap)) <= 31 lazy rebuild.
+ */
+mini_os_uint32_t mini_os_tickless_next_delta(void);
+
+/**
+ * @brief Advance kernel time by elapsed_ticks after a Tickless low-power sleep and dispatch due events
+ * @param[in] elapsed_ticks Ticks elapsed in hardware low-power timer (handles early, exact, or overslept wakeups)
+ */
+void mini_os_tickless_step(mini_os_uint32_t elapsed_ticks);
+#endif /* MINI_OS_TICK_WHEEL_OPT */
+
 #if MINI_OS_THREAD_DEADLINE
 /**
  * @brief Reserve CBS bandwidth (runtime / period) against the global DL admission cap

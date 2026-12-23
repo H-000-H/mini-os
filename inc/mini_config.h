@@ -271,8 +271,24 @@
 #define MINI_OS_CONTROL_REGISTER_PSP_USER 3u
 #define MINI_OS_NONE_THREAD_TO_RESTORE 0u /**< marker: no outgoing thread on first switch */
 
-/* Thread time-wheel slot count (must be a power of 2). */
-#ifdef CONFIG_MINI_OS_TICK_WHEEL
+/* Prime-slot sorted expire-tick time wheel optimization:
+ *  1 = 31-slot Mersenne prime wheel (2^5 - 1) with 31-bit occupancy bitmap,
+ *      per-slot min-expire cache, ascending expire_tick early-exit (zero round-- writes),
+ *      startup phase scattering, DEFER/COALESCE policies, and Tickless nearest_expire cache.
+ *  0 = classic power-of-2 slot wheel with O(1) tail insert and per-revolution round countdown. */
+#ifdef CONFIG_MINI_OS_TICK_WHEEL_OPT
+#define MINI_OS_TICK_WHEEL_OPT CONFIG_MINI_OS_TICK_WHEEL_OPT
+#elif defined(MINI_OS_TICK_WHEEL_OPT)
+/* external override */
+#else
+#define MINI_OS_TICK_WHEEL_OPT 1
+#endif
+
+/* Time-wheel slot count: fixed at 31 (Mersenne prime 2^5 - 1, fits single 32-bit bitmap)
+ * when MINI_OS_TICK_WHEEL_OPT=1; configurable power of 2 (default 32) when MINI_OS_TICK_WHEEL_OPT=0. */
+#if MINI_OS_TICK_WHEEL_OPT
+#define MINI_OS_TICK_WHEEL 31u
+#elif defined(CONFIG_MINI_OS_TICK_WHEEL)
 #define MINI_OS_TICK_WHEEL CONFIG_MINI_OS_TICK_WHEEL
 #elif defined(MINI_OS_TICK_WHEEL)
 /* external override */
@@ -281,6 +297,26 @@
 #endif
 
 #define MINI_OS_TICK_WHEEL_MASK (MINI_OS_TICK_WHEEL - 1)
+
+#if MINI_OS_TICK_WHEEL_OPT
+/* Bucket node count threshold above which MINI_OS_TIMER_FLAG_DEFER shifts +1 slot. */
+#ifdef CONFIG_MINI_OS_TIMER_DEFER_THRESHOLD
+#define MINI_OS_TIMER_DEFER_THRESHOLD CONFIG_MINI_OS_TIMER_DEFER_THRESHOLD
+#elif defined(MINI_OS_TIMER_DEFER_THRESHOLD)
+/* external override */
+#else
+#define MINI_OS_TIMER_DEFER_THRESHOLD 4u
+#endif
+
+/* Default max startup phase-scatter window in ticks (1 .. MINI_OS_TIMER_SCATTER_MAX). */
+#ifdef CONFIG_MINI_OS_TIMER_SCATTER_MAX
+#define MINI_OS_TIMER_SCATTER_MAX CONFIG_MINI_OS_TIMER_SCATTER_MAX
+#elif defined(MINI_OS_TIMER_SCATTER_MAX)
+/* external override */
+#else
+#define MINI_OS_TIMER_SCATTER_MAX 31u
+#endif
+#endif /* MINI_OS_TICK_WHEEL_OPT */
 
 /* 64-bit tick counting via 32-bit wrap-around counter (enables mini_os_get_tick_long_time()). */
 #ifdef CONFIG_MINI_OS_LONG_TIME

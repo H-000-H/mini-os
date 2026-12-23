@@ -14,13 +14,13 @@ implementing the `arch/` port layer — the scheduler and synchronization primit
 
 | Subsystem | Capabilities |
 | :--- | :--- |
-| Scheduler | 32 priority levels (`0` = highest, RT-Thread style; `MINI_OS_PRIORITY - 1` = `31` = idle); O(1) next-thread selection via ready bitmap + CTZ; optional round-robin time slicing; layered tick wheel; optional EDF / `SCHED_DEADLINE` scheduling |
+| Scheduler | 32 priority levels (`0` = highest, RT-Thread style; `MINI_OS_PRIORITY - 1` = `31` = idle); O(1) next-thread selection via ready bitmap + CTZ; optional round-robin time slicing; 31-slot Mersenne prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT`, or classic 32-slot wheel) with Tickless idle sleep hooks; optional EDF / `SCHED_DEADLINE` scheduling |
 | Thread | Dynamic and static creation; suspend / resume; runtime priority updates (with PI rollback); `yield`; tick, millisecond, and absolute-tick delays; exit cleanup callback; dedicated idle thread and hook; optional detach / join |
 | Semaphore | Counting and binary; `give` / `take` plus `*_isr` variants; `kill` support (wakes parked takers with `MINI_OS_ERR_DEAD`) |
 | Mutex | Optional recursive locking; chained priority and deadline inheritance; `kill_held` force-releases locks held by a deleted thread |
 | Event object | Optional 32-bit bitmap with OR / WHOLE match, snapshot consumption (bit 0 highest), `get` / `clear` / auto-clear, `give` / `take` aliases, ISR-safe `set`, `kill` support |
 | Queue | Fixed-size message FIFO with blocking send / receive, `*_isr` variants, and `kill` support |
-| Timer | Optional hard timers (tick / ISR context) and soft timers (dedicated service thread); one-shot and periodic modes on a dedicated timer wheel |
+| Timer | Optional hard timers (tick / ISR context) and soft timers (dedicated service thread); one-shot and periodic modes with phase scattering, ISR congestion deferral (`DEFER`), and Tickless wakeup coalescing (`COALESCE`) |
 | Memory | First-fit heap with block splitting and adjacent coalescing; optional slab allocator; heap bounds supplied by the linker script |
 | Time & critical sections | Optional 64-bit tick counter; PRIMASK full masking or BASEPRI threshold critical sections |
 | Port layer | ARM Cortex-M0/M0+/M3/M4/M7 (PendSV context switch, SVC dispatch, optional lazy FPU context save, and MSP stack-overflow sentinel); `arch/risc-v/` reserved |
@@ -48,6 +48,7 @@ Every option resolves in the same order:
 | FPU lazy save | `MINI_OS_USE_FPU` |
 | Stack overflow check | `MINI_OS_STACK_OVERFLOW_CHECK` |
 | Deadline scheduling | `MINI_OS_THREAD_EDF` / `MINI_OS_THREAD_DEADLINE` |
+| Prime sorted wheel & Tickless (on by default) | `MINI_OS_TICK_WHEEL_OPT` |
 
 > Each switch has a matching `Kconfig.mini_tree` entry (`depends on OS_MINI_OS`). Enable options via
 > `menuconfig.py` or by setting **`CONFIG_<NAME>=y`** in `.config` (**Kconfig `bool` symbols require

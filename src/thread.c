@@ -123,7 +123,11 @@ static mini_os_err_t mini_os_thread_init(mini_os_thread_t* thread, const char* n
 #if MINI_OS_STACK_OVERFLOW_CHECK
     stack_buffer[0] = MINI_OS_STACK_MAGIC;
 #endif
+#if MINI_OS_TICK_WHEEL_OPT
+    thread->expire_tick = 0u;
+#else
     thread->round = 0;
+#endif
     thread->resume_time = 0;
     thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
 #if MINI_OS_TIME_SLICE
@@ -379,10 +383,14 @@ mini_os_err_t mini_os_thread_suspend(mini_os_thread_t* thread)
             /* Freeze remaining plain-delay / CBS-throttle countdown. */
             thread->resume_time = (mini_os_tick_t)mini_os_wheel_remain(thread);
         }
-        if (!mini_os_list_is_empty(&thread->list_node))
+        if (thread->wheel_slot < MINI_OS_TICK_WHEEL)
+        {
+            (void)mini_os_wheel_remove(thread);
+        }
+        else if (!mini_os_list_is_empty(&thread->list_node))
+        {
             mini_os_list_remove(&thread->list_node);
-        thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
-        thread->round = 0;
+        }
     }
     else
     {

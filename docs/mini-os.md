@@ -60,11 +60,15 @@ Core implementation: `lib/mini-os/src/schedule.c`.
 
 ### 2.2 Thread Time Wheel
 
-Thread delays and synchronization timeouts share a power-of-two time wheel (`s_wheel[MINI_OS_TICK_WHEEL]`, default 32 slots):
+Thread delays and synchronization timeouts share `s_wheel[MINI_OS_TICK_WHEEL]`, selectable at compile time via `MINI_OS_TICK_WHEEL_OPT` (default `1`):
 
-- **Insertion**: `slot = (current + ticks) & MASK`, `round = (ticks - 1) >> CTZ(WHEEL)`.
+- **Optimized 31-slot Mersenne prime wheel (`MINI_OS_TICK_WHEEL_OPT = 1`, default)**:
+  - Uses `31` (`2^5 - 1`) slots with division-free `mini_os_wheel_mod31()`, a single-word 31-bit occupancy bitmap (`s_wheel_bitmap`), and a contiguous `s_wheel_min_expire[31]` cache so empty or non-due revolutions exit SysTick in O(1) without dereferencing list nodes or writing `round--` counters.
+  - Stores unsigned 32-bit `expire_tick` in ascending order per bucket (with O(1) empty, head, and tail fast paths) for ISR early exit, and exposes `mini_os_tickless_next_delta()` + `mini_os_tickless_step()` for O(1) multi-revolution Tickless sleep.
+- **Classic power-of-two wheel (`MINI_OS_TICK_WHEEL_OPT = 0`)**:
+  - Uses `MINI_OS_TICK_WHEEL` slots (default `32`): `slot = (current + ticks) & MASK`, `round = (ticks - 1) >> CTZ(WHEEL)` with unsorted O(1) tail insertion for minimum `.bss` and maximum raw IPC timeout-cancel churn throughput.
 - **Dual-node parking**: `mini_os_sync_wait_park()` links `wait_node` onto the sync object's wait list and `list_node` onto the time wheel; waking unlinks both to prevent double wake-ups.
-- **SysTick order**: mask IRQs → expire thread wheel → decrement time slice (if `MINI_OS_TIME_SLICE`) → increment tick → advance timer wheel (if `MINI_OS_TIMER`) → call `mini_os_schedule_yield_isr()`. **The trailing `yield_isr()` call is mandatory**: expiring a wait only moves the thread to a ready list, and Cortex-M exception return does not reschedule unless PendSV is explicitly pended.
+- **SysTick order**: mask IRQs → advance tick & expire thread wheel → decrement time slice (if `MINI_OS_TIME_SLICE`) → advance timer wheel (if `MINI_OS_TIMER`) → call `mini_os_schedule_yield_isr()`. **The trailing `yield_isr()` call is mandatory**: expiring a wait only moves the thread to a ready list, and Cortex-M exception return does not reschedule unless PendSV is explicitly pended.
 
 ### 2.3 Exception Priorities and Context Switch
 
@@ -164,7 +168,7 @@ Implementation: `lib/mini-os/src/timer.c`. Timers run on an **independent timer 
 | `SOFT` | Dedicated service thread | Expired timers queue onto `s_soft_pending` |
 
 - **Service thread**: uses a static TCB and stack (`MINI_OS_TIMER_THREAD_STACK_SIZE`, default 512 B) at priority `MINI_OS_PRIORITY - 2`, spawned lazily on the first `SOFT` timer start after the scheduler is up.
-- **Wheel-insertion and re-arm order**: if the target slot equals the slot currently being serviced, the timer inserts at the **head** with an adjusted round to avoid firing twice in the same tick; timers are re-armed (periodic) or disarmed (one-shot) **before** invoking the callback so self-stop/delete inside the callback is safe.
+- **Wheel-insertion and policies**: timers are re-armed (periodic) or disarmed (one-shot) **before** invoking the callback so self-stop/delete inside the callback is safe. Under `MINI_OS_TICK_WHEEL_OPT = 1`, `s_timer_wheel` uses 31 Mersenne prime slots sorted by ascending `expire_tick` and adds `mini_os_timer_create_phased[_static]()` (`init_delay` vs `period` + startup phase scatter), `mini_os_timer_create_defer[_static]()` (`+1..N` slot deferral when bucket load reaches `MINI_OS_TIMER_DEFER_THRESHOLD`), `mini_os_timer_create_coalesce[_static]()` (`SOFT` wakeup snapping for Tickless low power), and `mini_os_timer_next_expire_delta()` / `mini_os_timer_tick_advance()`.
 
 ---
 
@@ -227,7 +231,10 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_PRIORITY` | `int` / `32` | Priority count (multiple of 8, max 32; smaller = higher) |
 | `MINI_OS_DEFAULT_SYSTICK` | `int` / `1000` | Tick rate in Hz |
 | `MINI_OS_CPU_CLOCK_HZ` | `int` / `72000000` | CPU clock in Hz for SysTick reload calculation |
-| `MINI_OS_TICK_WHEEL` | `int` / `32` | Thread time-wheel slots (power of two) |
+| `MINI_OS_TICK_WHEEL_OPT` | `bool` / `y` | 31-slot Mersenne prime sorted `expire_tick` wheel + Tickless & policy APIs (`n` = classic pow2 `round` wheel) |
+| `MINI_OS_TICK_WHEEL` | `int` / `32` | Thread/timer wheel slots when `MINI_OS_TICK_WHEEL_OPT=n` (power of two; fixed at `31` when `OPT=y`) |
+| `MINI_OS_TIMER_DEFER_THRESHOLD` | `int` / `4` | Bucket load threshold triggering `+1` slot deferral in `DEFER` timers (`depends on MINI_OS_TICK_WHEEL_OPT`) |
+| `MINI_OS_TIMER_SCATTER_MAX` | `int` / `31` | Default max startup phase-scatter window in ticks (`depends on MINI_OS_TICK_WHEEL_OPT`) |
 | `MINI_OS_THREAD_MIN_STACK_SIZE` | `int` / `256` | Minimum thread stack size in bytes |
 | `MINI_OS_DEFAULT_IDLE_STACK_SIZE` | `int` / `256` | Idle thread stack size in bytes |
 | `MINI_OS_TIMER` | `bool` / `n` | Software timer module (`src/timer.c` and SysTick hook omitted when `n`) |

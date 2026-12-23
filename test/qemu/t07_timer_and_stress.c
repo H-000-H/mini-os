@@ -100,6 +100,132 @@ static void test_timers(void)
     (void)mini_os_timer_delete(s_sib_stop);
 }
 
+#if MINI_OS_TICK_WHEEL_OPT
+static void test_timer_wheel_opt(void)
+{
+    static mini_os_timer_t st_coal;
+    mini_os_timer_t*        batch[6];
+    mini_os_timer_t *      t_short, *t_long, *t_phased, *t_anchor, *t_c1, *t_c2;
+    mini_os_tick_t         t0 = 0, t_first = 0;
+    mini_os_uint32_t       d1, d2;
+    int                    distinct_init = 0;
+
+    /* 1. Multi-revolution sorted bucket (5 ticks + 62 ticks = 2*31 revolutions in prime wheel) */
+    s_hard_hits = 0;
+    t_long = mini_os_timer_create("rev2", hard_cb, (void*)(intptr_t)100, 62,
+                                  MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    t_short = mini_os_timer_create("rev0", hard_cb, (void*)(intptr_t)1, 31,
+                                   MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    {
+        mini_os_irq_t irq = mini_os_irq_save();
+        (void)mini_os_timer_start(t_long);  /* inserted first with later expire_tick (+62) */
+        (void)mini_os_timer_start(t_short); /* inserted second into same slot (+31): must sort ahead! */
+        mini_os_irq_restore(irq);
+    }
+    (void)mini_os_thread_delay_ms(40U);
+    CHECK("same-slot earlier timer fires on rev 1 while rev 2 stays armed", s_hard_hits == 1);
+    (void)mini_os_thread_delay_ms(30U);
+    CHECK("same-slot 2-revolution (62-tick) timer fires accurately", s_hard_hits == 101);
+    (void)mini_os_timer_delete(t_short);
+    (void)mini_os_timer_delete(t_long);
+
+    /* 2. Phase separation (init_delay != period) and 1..x startup phase scattering */
+    s_hard_hits = 0;
+    (void)mini_os_get_tick(&t0);
+    t_phased = mini_os_timer_create_phased("phased", hard_cb, (void*)(intptr_t)1,
+                                           3, 18, 0, MINI_OS_TIMER_FLAG_PERIODIC, MINI_OS_TIMER_FLAG_HARD);
+    (void)mini_os_timer_start(t_phased);
+    (void)mini_os_thread_delay_ms(8U);
+    (void)mini_os_get_tick(&t_first);
+    CHECK("phased timer fires initial shot at init_delay (3) before period (18)",
+          s_hard_hits == 1 && (uint32_t)(t_first - t0) < 15U);
+    (void)mini_os_thread_delay_ms(20U);
+    CHECK("phased timer reloads with period (18) on subsequent shots", s_hard_hits == 2);
+    (void)mini_os_timer_delete(t_phased);
+
+    for (int i = 0; i < 6; i++)
+    {
+        batch[i] = mini_os_timer_create_phased("scat", hard_cb, (void*)(intptr_t)1,
+                                               0, 30, 20, MINI_OS_TIMER_FLAG_PERIODIC, MINI_OS_TIMER_FLAG_HARD);
+        if (i > 0 && batch[i]->init_tick != batch[0]->init_tick)
+            distinct_init++;
+        if (batch[i]->init_tick < 1 || batch[i]->init_tick > 20)
+            distinct_init = -100;
+    }
+    CHECK("startup phase scatter distributes init_tick across [1..scatter_max]", distinct_init >= 3);
+    for (int i = 0; i < 6; i++)
+        (void)mini_os_timer_delete(batch[i]);
+
+    /* 3. Policy Branch 1 (DEFER): congested slot (> MINI_OS_TIMER_DEFER_THRESHOLD) shifts +1 slot */
+    s_hard_hits = 0;
+    for (int i = 0; i < 6; i++)
+    {
+        batch[i] = mini_os_timer_create_defer("def", hard_cb, (void*)(intptr_t)1,
+                                              20, 20, 0, 2, MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    }
+    {
+        mini_os_irq_t irq = mini_os_irq_save();
+        for (int i = 0; i < 6; i++)
+            (void)mini_os_timer_start(batch[i]);
+        CHECK("DEFER policy shifts excess timers past threshold to next slot",
+              batch[0]->wheel_slot == batch[3]->wheel_slot &&
+                  batch[4]->wheel_slot != batch[0]->wheel_slot &&
+                  batch[4]->expire_tick == batch[0]->expire_tick + 1u);
+        mini_os_irq_restore(irq);
+    }
+    (void)mini_os_thread_delay_ms(30U);
+    CHECK("all deferred timers still fire cleanly", s_hard_hits == 6);
+    for (int i = 0; i < 6; i++)
+        (void)mini_os_timer_delete(batch[i]);
+
+    /* 4. Policy Branch 2 (COALESCE): soft timers snap to existing due point within window */
+    s_soft_hits = 0;
+    t_anchor = mini_os_timer_create("anch", soft_cb, NULL, 25,
+                                    MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_SOFT);
+    t_c1 = mini_os_timer_create_coalesce("c1", soft_cb, NULL, 20, 20, 6, MINI_OS_TIMER_FLAG_ONE_SHOT);
+    t_c2 = mini_os_timer_create_coalesce_static("c2", soft_cb, NULL, 22, 22, 5,
+                                                MINI_OS_TIMER_FLAG_ONE_SHOT, &st_coal);
+    {
+        mini_os_irq_t irq = mini_os_irq_save();
+        (void)mini_os_timer_start(t_anchor);
+        (void)mini_os_timer_start(t_c1);
+        (void)mini_os_timer_start(t_c2);
+        CHECK("COALESCE snaps soft timers to anchor expire_tick & slot",
+              t_c1->expire_tick == t_anchor->expire_tick &&
+                  t_c2->expire_tick == t_anchor->expire_tick &&
+                  t_c1->wheel_slot == t_anchor->wheel_slot);
+        mini_os_irq_restore(irq);
+    }
+    (void)mini_os_thread_delay_ms(35U);
+    CHECK("coalesced soft timers all execute on single wakeup", s_soft_hits == 3);
+    (void)mini_os_timer_delete(t_anchor);
+    (void)mini_os_timer_delete(t_c1);
+    (void)mini_os_timer_delete_static(t_c2);
+
+    /* 5. Tickless nearest_expire cache + bitmap lazy rebuild + multi-revolution step */
+    s_hard_hits = 0;
+    t_short = mini_os_timer_create("tk40", hard_cb, (void*)(intptr_t)10, 40,
+                                   MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    t_long = mini_os_timer_create("tk150", hard_cb, (void*)(intptr_t)20, 150,
+                                  MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    {
+        mini_os_irq_t irq = mini_os_irq_save();
+        (void)mini_os_timer_start(t_short);
+        (void)mini_os_timer_start(t_long);
+        d1 = mini_os_timer_next_expire_delta();
+        (void)mini_os_timer_stop(t_short); /* invalidates nearest_expire -> triggers bitmap lazy rebuild */
+        d2 = mini_os_timer_next_expire_delta();
+        mini_os_irq_restore(irq);
+    }
+    CHECK("Tickless nearest_expire cache & bitmap lazy rebuild accurate", d1 == 40U && d2 == 150U);
+    /* Jump 150 ticks (~4.84 revolutions of 31-slot wheel) in one O(1) Tickless step */
+    mini_os_tickless_step(150U);
+    CHECK("Tickless multi-revolution O(1) step fires 150-tick timer", s_hard_hits == 20);
+    (void)mini_os_timer_delete(t_short);
+    (void)mini_os_timer_delete(t_long);
+}
+#endif /* MINI_OS_TICK_WHEEL_OPT */
+
 /* --- Multi-thread mixed primitive stress & mass object churn leak check --- */
 enum
 {
@@ -224,5 +350,8 @@ static void test_concurrency_stress_and_churn(void)
 void t07_timer_and_stress(void)
 {
     test_timers();
+#if MINI_OS_TICK_WHEEL_OPT
+    test_timer_wheel_opt();
+#endif
     test_concurrency_stress_and_churn();
 }
