@@ -145,6 +145,18 @@ static mini_os_err_t mini_os_thread_init(mini_os_thread_t* thread, const char* n
 #if MINI_OS_EVENT
     thread->wait_mask = 0u;
 #endif
+#if MINI_OS_PERMISSION
+    {
+        static mini_os_uint32_t s_thread_uid_seq = 0u;
+        mini_os_irq_t           uid_irq = mini_os_irq_save();
+
+        s_thread_uid_seq++;
+        if (s_thread_uid_seq == 0u)
+            s_thread_uid_seq = 1u;
+        thread->thread_uid = s_thread_uid_seq;
+        mini_os_irq_restore(uid_irq);
+    }
+#endif
 
     thread->thread_cleanup = MINI_OS_NULL;
     thread->thread_cleanup_arg = MINI_OS_NULL;

@@ -433,4 +433,46 @@
 #define MINI_OS_THREAD_DEADLINE 0
 #endif
 
+/* Permission whitelist, global integrity hook, topic pub-sub IPC, and zero-copy mbox IPC. */
+#ifdef CONFIG_MINI_OS_PERMISSION
+#define MINI_OS_PERMISSION CONFIG_MINI_OS_PERMISSION
+#elif defined(MINI_OS_PERMISSION)
+/* external override */
+#else
+#define MINI_OS_PERMISSION 0
+#endif
+
+#ifdef CONFIG_MINI_OS_TOPIC_NAME_LEN
+#define MINI_OS_TOPIC_NAME_LEN CONFIG_MINI_OS_TOPIC_NAME_LEN
+#elif defined(MINI_OS_TOPIC_NAME_LEN)
+/* external override */
+#else
+#define MINI_OS_TOPIC_NAME_LEN 32
+#endif
+
+#ifdef CONFIG_MINI_OS_MBOX_NAME_LEN
+#define MINI_OS_MBOX_NAME_LEN CONFIG_MINI_OS_MBOX_NAME_LEN
+#elif defined(MINI_OS_MBOX_NAME_LEN)
+/* external override */
+#else
+#define MINI_OS_MBOX_NAME_LEN 32
+#endif
+
+/* Digest buffer capacity in bytes for the global integrity verify hook (32 fits up to SHA-256). */
+#ifdef CONFIG_MINI_OS_PERMISSION_DIGEST_SIZE
+#define MINI_OS_PERMISSION_DIGEST_SIZE CONFIG_MINI_OS_PERMISSION_DIGEST_SIZE
+#elif defined(MINI_OS_PERMISSION_DIGEST_SIZE)
+/* external override */
+#else
+#define MINI_OS_PERMISSION_DIGEST_SIZE 32u
+#endif
+
+/* Optional section/alignment attributes for future hardware MPU integration. */
+#ifndef MINI_OS_PERMISSION_SECTION
+#define MINI_OS_PERMISSION_SECTION
+#endif
+#ifndef MINI_OS_PERMISSION_ALIGN
+#define MINI_OS_PERMISSION_ALIGN 8u
+#endif
+
 #endif /* MINI_CONFIG_H */

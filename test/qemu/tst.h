@@ -3,8 +3,10 @@
 #define MINI_OS_TST_H
 
 #include "event.h"
+#include "mbox.h"
 #include "memory.h"
 #include "mutex.h"
+#include "permission.h"
 #include "port.h"
 #include "queue.h"
 #include "schedule.h"
@@ -12,6 +14,7 @@
 #include "spinlock.h"
 #include "thread.h"
 #include "timer.h"
+#include "topic.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -51,5 +54,6 @@ void t04_mutex(void);
 void t05_queue(void);
 void t06_event(void);
 void t07_timer_and_stress(void);
+void t08_permission_and_ipc(void);
 
 #endif /* MINI_OS_TST_H */

@@ -17,6 +17,7 @@ if [ "$1" = "--list" ]; then
 05  message queue
 06  event bitmap
 07  timer & concurrency stress
+08  permission whitelist, topic pub-sub & zero-copy mbox
 MSG
     exit 0
 fi
@@ -24,7 +25,7 @@ fi
 SEL=""
 for a in "$@"; do
     case "$a" in
-        [0-7]|0[0-7]) SEL="${SEL:+$SEL,}$(printf '%02d' "$a")" ;;
+        [0-8]|0[0-8]) SEL="${SEL:+$SEL,}$(printf '%02d' "$a")" ;;
         *) echo "unknown phase: $a (use --list)"; exit 2 ;;
     esac
 done

@@ -69,6 +69,24 @@ else()
     message(STATUS "mini-os: software timer OFF (src/timer.c not compiled)")
 endif()
 
+set(MINI_OS_BUILD_PERMISSION ON)
+if(EXISTS "${MINI_TREE_CONFIG}")
+    file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_permission REGEX "^CONFIG_MINI_OS_PERMISSION=y$")
+    if(NOT _mini_os_permission)
+        set(MINI_OS_BUILD_PERMISSION OFF)
+    endif()
+endif()
+if(MINI_OS_BUILD_PERMISSION)
+    list(APPEND MINI_OS_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/permission.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/topic.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mbox.c
+    )
+    message(STATUS "mini-os: permission & guarded IPC ON (CONFIG_MINI_OS_PERMISSION)")
+else()
+    message(STATUS "mini-os: permission & guarded IPC OFF")
+endif()
+
 add_library(${CMAKE_PROJECT_NAME}
     STATIC ${MINI_OS_SRC}
 )

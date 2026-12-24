@@ -20,6 +20,7 @@ implementing the `arch/` port layer — the scheduler and synchronization primit
 | Mutex | Optional recursive locking; chained priority and deadline inheritance; `kill_held` force-releases locks held by a deleted thread |
 | Event object | Optional 32-bit bitmap with OR / WHOLE match, snapshot consumption (bit 0 highest), `get` / `clear` / auto-clear, `give` / `take` aliases, ISR-safe `set`, `kill` support |
 | Queue | Fixed-size message FIFO with blocking send / receive, `*_isr` variants, and `kill` support |
+| Permission & Guarded IPC | Optional per-object thread whitelist (`mini_os_permission_*`, dynamic/static, runtime remove/evict, `seal`, `thread_uid` TCB-reuse protection) across `semaphore` / `mutex` / `queue` / `event`, single global integrity verify hook, one-to-many `topic` pub-sub state mailbox, zero-copy `mbox` ownership-transfer mailbox, and reserved port MPU hooks |
 | Timer | Optional hard timers (tick / ISR context) and soft timers (dedicated service thread); one-shot and periodic modes with phase scattering, ISR congestion deferral (`DEFER`), and Tickless wakeup coalescing (`COALESCE`) |
 | Memory | First-fit heap with block splitting and adjacent coalescing; optional slab allocator; heap bounds supplied by the linker script |
 | Time & critical sections | Optional 64-bit tick counter; PRIMASK full masking or BASEPRI threshold critical sections |
@@ -48,6 +49,7 @@ Every option resolves in the same order:
 | FPU lazy save | `MINI_OS_USE_FPU` |
 | Stack overflow check | `MINI_OS_STACK_OVERFLOW_CHECK` |
 | Deadline scheduling | `MINI_OS_THREAD_EDF` / `MINI_OS_THREAD_DEADLINE` |
+| Permission & guarded IPC (`topic` / `mbox`) | `MINI_OS_PERMISSION` |
 | Prime sorted wheel & Tickless (on by default) | `MINI_OS_TICK_WHEEL_OPT` |
 
 > Each switch has a matching `Kconfig.mini_tree` entry (`depends on OS_MINI_OS`). Enable options via

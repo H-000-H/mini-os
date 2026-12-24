@@ -34,6 +34,7 @@ add_definitions(
     -DCONFIG_MINI_OS_SPINLOCK=1
     -DCONFIG_MINI_OS_LONG_TIME=1
     -DCONFIG_MINI_OS_STACK_OVERFLOW_CHECK=1
+    -DCONFIG_MINI_OS_PERMISSION=1
     -DTEST_PHASES="${TEST_PHASES}"
 )
 
@@ -50,6 +51,7 @@ add_executable(mini_os_qemu
     t05_queue.c
     t06_event.c
     t07_timer_and_stress.c
+    t08_permission_and_ipc.c
     ${MINI_OS_ROOT}/src/memory.c
     ${MINI_OS_ROOT}/src/queue.c
     ${MINI_OS_ROOT}/src/schedule.c
@@ -58,6 +60,9 @@ add_executable(mini_os_qemu
     ${MINI_OS_ROOT}/src/semaphore.c
     ${MINI_OS_ROOT}/src/event.c
     ${MINI_OS_ROOT}/src/timer.c
+    ${MINI_OS_ROOT}/src/permission.c
+    ${MINI_OS_ROOT}/src/topic.c
+    ${MINI_OS_ROOT}/src/mbox.c
     ${MINI_OS_ROOT}/arch/arm/cortex-m/port/port.c
     ${MINI_OS_ROOT}/arch/arm/cortex-m/port/port.S
 )

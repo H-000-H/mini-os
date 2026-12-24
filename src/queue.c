@@ -9,6 +9,9 @@
 #include "minierr.h"
 #include <memory.h>
 #include <obj.h>
+#if MINI_OS_PERMISSION
+#include <permission.h>
+#endif
 #include <redef.h>
 #include <schedule.h>
 
@@ -126,6 +129,14 @@ static mini_os_err_t mini_os_queue_delete_common(mini_os_queue_t* queue, mini_os
         return MINI_OS_ERR_INVAL;
     if (mini_os_obj_is_static(&queue->obj) != is_static)
         return MINI_OS_ERR_NOTSUPP;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&queue->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     if (mini_os_obj_user_count(&queue->obj) > 1u)
@@ -160,6 +171,14 @@ mini_os_err_t mini_os_queue_enable_kill(mini_os_queue_t* queue)
 {
     if (queue == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&queue->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
     mini_os_obj_enable_kill(&queue->obj);
     return MINI_OS_OK;
 }
@@ -173,6 +192,11 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
 
     if (queue == MINI_OS_NULL || msg == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&queue->obj, MINI_OS_PERM_WRITE);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&queue->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -240,6 +264,13 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
                 wait_ticks = (mini_os_tick_t)remain;
             }
             err = mini_os_sync_wait_park_ex(&queue->send_list, 0u, wait_ticks, irq, &queue->obj, queue, aux, sizeof(mini_os_queue_t), &ref_held);
+#if MINI_OS_PERMISSION
+            if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&queue->obj, MINI_OS_PERM_WRITE) != MINI_OS_OK)
+            {
+                err = MINI_OS_ERR_PERM;
+                break;
+            }
+#endif
             if (err != MINI_OS_OK)
                 break;
         }
@@ -258,6 +289,11 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
 
     if (queue == MINI_OS_NULL || msg == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&queue->obj, MINI_OS_PERM_READ);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&queue->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -325,6 +361,13 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
                 wait_ticks = (mini_os_tick_t)remain;
             }
             err = mini_os_sync_wait_park_ex(&queue->receive_list, 0u, wait_ticks, irq, &queue->obj, queue, aux, sizeof(mini_os_queue_t), &ref_held);
+#if MINI_OS_PERMISSION
+            if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&queue->obj, MINI_OS_PERM_READ) != MINI_OS_OK)
+            {
+                err = MINI_OS_ERR_PERM;
+                break;
+            }
+#endif
             if (err != MINI_OS_OK)
                 break;
         }
@@ -340,6 +383,14 @@ mini_os_err_t mini_os_queue_send_isr(mini_os_queue_t* queue, const void* msg)
 
     if (queue == MINI_OS_NULL || msg == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_isr(&queue->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     if (queue->depth >= queue->max_depth)
@@ -363,6 +414,14 @@ mini_os_err_t mini_os_queue_receive_isr(mini_os_queue_t* queue, void* msg)
 
     if (queue == MINI_OS_NULL || msg == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_isr(&queue->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     if (queue->depth == 0)

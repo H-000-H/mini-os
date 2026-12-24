@@ -11,6 +11,10 @@
 #include <memory.h>
 #include <mini_config.h>
 #include <obj.h>
+#if MINI_OS_PERMISSION
+#include <permission.h>
+#include <port.h>
+#endif
 #include <redef.h>
 #include <schedule.h>
 #include <semaphore.h>
@@ -254,6 +258,12 @@ mini_os_err_t mini_os_mutex_lock(mini_os_mutex_t* mutex, mini_os_tick_t timeout_
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    /* Reject unauthorized callers upfront before priority/deadline inheritance can run. */
+    ret = mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW);
+    if (ret != MINI_OS_OK)
+        return ret;
+#endif
     ret = mini_os_obj_acquire(&mutex->obj);
     if (ret != MINI_OS_OK)
         return ret;
@@ -330,6 +340,10 @@ mini_os_err_t mini_os_mutex_lock(mini_os_mutex_t* mutex, mini_os_tick_t timeout_
             mini_os_mutex_propagate(mutex->owner, MINI_OS_PRIORITY, 0, 0u);
         }
         mini_os_irq_restore(irq);
+#if MINI_OS_PERMISSION
+        if (ref_held != MINI_OS_FALSE && ret == MINI_OS_ERR_TIMEOUT && mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW) != MINI_OS_OK)
+            ret = MINI_OS_ERR_PERM;
+#endif
     }
     if (ref_held != MINI_OS_FALSE)
         mini_os_obj_release(&mutex->obj, mutex, sizeof(mini_os_mutex_t));
@@ -343,12 +357,20 @@ mini_os_err_t mini_os_mutex_unlock(mini_os_mutex_t* mutex)
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    if (mutex->obj.permission != MINI_OS_NULL && mini_os_port_in_isr() != MINI_OS_FALSE)
+        return MINI_OS_ERR_ISR;
+#endif
 
     irq = mini_os_irq_save();
     current = mini_os_thread_get_current();
     if (current == MINI_OS_NULL || mutex->owner != current)
     {
         mini_os_irq_restore(irq);
+#if MINI_OS_PERMISSION
+        if (mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW) != MINI_OS_OK)
+            return MINI_OS_ERR_PERM;
+#endif
         return MINI_OS_ERR_INVAL;
     }
     mutex->depth--;
@@ -373,6 +395,14 @@ mini_os_err_t mini_os_mutex_lock_isr(mini_os_mutex_t* mutex)
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_isr(&mutex->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     current = mini_os_thread_get_current();
@@ -412,6 +442,14 @@ mini_os_err_t mini_os_mutex_unlock_isr(mini_os_mutex_t* mutex)
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_isr(&mutex->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     current = mini_os_thread_get_current();
@@ -439,6 +477,14 @@ mini_os_err_t mini_os_mutex_enable_kill(mini_os_mutex_t* mutex)
 {
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&mutex->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
     /* Waiters block inside mini_os_semaphore_take(), so report kill as MINI_OS_ERR_TIMEOUT. */
     mini_os_obj_enable_kill_reports_timeout(&mutex->obj);
     return MINI_OS_OK;
@@ -495,6 +541,14 @@ static mini_os_err_t mini_os_mutex_delete_common(mini_os_mutex_t* mutex, mini_os
         return MINI_OS_ERR_INVAL;
     if (mini_os_obj_is_static(&mutex->obj) != is_static)
         return MINI_OS_ERR_NOTSUPP;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&mutex->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     if (mini_os_obj_user_count(&mutex->obj) > 1u && mini_os_obj_is_kill_enabled(&mutex->obj) == MINI_OS_FALSE)

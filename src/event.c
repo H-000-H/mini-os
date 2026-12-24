@@ -8,6 +8,9 @@
 #include <event.h>
 #include <list.h>
 #include <obj.h>
+#if MINI_OS_PERMISSION
+#include <permission.h>
+#endif
 #include <redef.h>
 #include <schedule.h>
 #include <thread.h>
@@ -92,6 +95,14 @@ static mini_os_err_t mini_os_event_delete_common(mini_os_event_t* event, mini_os
         return MINI_OS_ERR_INVAL;
     if (mini_os_obj_is_static(&event->obj) != is_static)
         return MINI_OS_ERR_NOTSUPP;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&event->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     if (mini_os_obj_user_count(&event->obj) > 1u)
@@ -120,6 +131,14 @@ mini_os_err_t mini_os_event_enable_kill(mini_os_event_t* event)
 {
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&event->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
     mini_os_obj_enable_kill(&event->obj);
     return MINI_OS_OK;
 }
@@ -180,6 +199,11 @@ mini_os_err_t mini_os_event_set(mini_os_event_t* event, mini_os_uint32_t bits)
 
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_WRITE);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&event->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -197,6 +221,11 @@ mini_os_err_t mini_os_event_set_isr(mini_os_event_t* event, mini_os_uint32_t bit
 
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_isr(&event->obj);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&event->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -215,6 +244,11 @@ mini_os_err_t mini_os_event_get(mini_os_event_t* event, mini_os_uint32_t* bits)
 
     if (event == MINI_OS_NULL || bits == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_READ);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&event->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -233,6 +267,11 @@ mini_os_err_t mini_os_event_clear(mini_os_event_t* event, mini_os_uint32_t bits)
 
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_WRITE);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&event->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -251,6 +290,11 @@ mini_os_err_t mini_os_event_set_auto_clear(mini_os_event_t* event, mini_os_bool_
 
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_WRITE);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&event->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -272,6 +316,11 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
 
     if (event == MINI_OS_NULL || out_bits == MINI_OS_NULL || mask == 0u)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_READ);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&event->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -341,6 +390,13 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
                 wait_ticks = (mini_os_tick_t)remain;
             }
             err = mini_os_sync_wait_park_ex(&event->wait_list, mask, wait_ticks, irq, &event->obj, event, MINI_OS_NULL, sizeof(mini_os_event_t), &ref_held);
+#if MINI_OS_PERMISSION
+            if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&event->obj, MINI_OS_PERM_READ) != MINI_OS_OK)
+            {
+                err = MINI_OS_ERR_PERM;
+                break;
+            }
+#endif
             if (err != MINI_OS_OK)
                 break;
         }

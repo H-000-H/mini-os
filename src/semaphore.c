@@ -11,6 +11,9 @@
 #include <memory.h>
 #include <mini_config.h>
 #include <obj.h>
+#if MINI_OS_PERMISSION
+#include <permission.h>
+#endif
 #include <redef.h>
 #include <schedule.h>
 #include <thread.h>
@@ -133,6 +136,11 @@ mini_os_err_t mini_os_semaphore_to_binary(mini_os_semaphore_t* semaphore)
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    ret = mini_os_permission_check_admin(&semaphore->obj);
+    if (ret != MINI_OS_OK)
+        return ret;
+#endif
 
     irq = mini_os_irq_save();
     /* Reject if any unit is held or waiters are parked; shrinking capacity would drop owed gives. */
@@ -156,6 +164,11 @@ mini_os_err_t mini_os_semaphore_to_counting(mini_os_semaphore_t* semaphore, mini
 
     if (semaphore == MINI_OS_NULL || max_count < 2u)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    ret = mini_os_permission_check_admin(&semaphore->obj);
+    if (ret != MINI_OS_OK)
+        return ret;
+#endif
 
     irq = mini_os_irq_save();
     if (semaphore->max_count != 1u)
@@ -182,6 +195,14 @@ static mini_os_err_t mini_os_semaphore_delete_common(mini_os_semaphore_t* semaph
         return MINI_OS_ERR_INVAL;
     if (mini_os_obj_is_static(&semaphore->obj) != is_static)
         return MINI_OS_ERR_NOTSUPP;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&semaphore->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     if (mini_os_obj_user_count(&semaphore->obj) > 1u && mini_os_obj_is_kill_enabled(&semaphore->obj) == MINI_OS_FALSE)
@@ -217,6 +238,14 @@ mini_os_err_t mini_os_semaphore_enable_kill(mini_os_semaphore_t* semaphore)
 {
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(&semaphore->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
     /* Report MINI_OS_ERR_DEAD to killed takers (matching queue and event group). */
     mini_os_obj_enable_kill(&semaphore->obj);
     return MINI_OS_OK;
@@ -228,6 +257,14 @@ mini_os_err_t mini_os_semaphore_get_count(mini_os_semaphore_t* semaphore, mini_o
 
     if (semaphore == MINI_OS_NULL || count == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_current(&semaphore->obj, MINI_OS_PERM_READ);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     *count = semaphore->count;
@@ -243,6 +280,11 @@ mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tic
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    err = mini_os_permission_check_current(&semaphore->obj, MINI_OS_PERM_READ);
+    if (err != MINI_OS_OK)
+        return err;
+#endif
     err = mini_os_obj_acquire(&semaphore->obj);
     if (err != MINI_OS_OK)
         return err;
@@ -268,6 +310,10 @@ mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tic
     {
         /* Park atomically under IRQ lock; give() hands the unit directly so count is untouched. */
         err = mini_os_sync_wait_park_ex(&semaphore->wait_list, 0u, timeout_tick, irq, &semaphore->obj, semaphore, MINI_OS_NULL, sizeof(mini_os_semaphore_t), &ref_held);
+#if MINI_OS_PERMISSION
+        if (ref_held != MINI_OS_FALSE && err == MINI_OS_ERR_TIMEOUT && mini_os_permission_check_current(&semaphore->obj, MINI_OS_PERM_READ) != MINI_OS_OK)
+            err = MINI_OS_ERR_PERM;
+#endif
     }
     if (ref_held != MINI_OS_FALSE)
         mini_os_obj_release(&semaphore->obj, semaphore, sizeof(mini_os_semaphore_t));
@@ -283,6 +329,14 @@ mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_current(&semaphore->obj, MINI_OS_PERM_WRITE);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     woken = mini_os_semaphore_wake_one(semaphore);
@@ -309,6 +363,14 @@ mini_os_err_t mini_os_semaphore_give_isr(mini_os_semaphore_t* semaphore)
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_PERMISSION
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_isr(&semaphore->obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#endif
 
     irq = mini_os_irq_save();
     woken = mini_os_semaphore_wake_one(semaphore);

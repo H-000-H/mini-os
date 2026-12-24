@@ -53,8 +53,13 @@ typedef enum
 #endif
 
 /* Max nested in-flight sync-object references recorded on a parked TCB so
- * thread deletion can drop them (mutex_lock parks via its embedded semaphore). */
+ * thread deletion can drop them (mutex_lock parks via its embedded semaphore;
+ * topic/mbox add one outer object layer when MINI_OS_PERMISSION is enabled). */
+#if MINI_OS_PERMISSION
+#define MINI_OS_THREAD_WAIT_REF_MAX 3u
+#else
 #define MINI_OS_THREAD_WAIT_REF_MAX 2u
+#endif
 
 /**
  * @brief Thread control block (TCB)
@@ -87,6 +92,9 @@ struct mini_os_thread
     mini_os_list_t        hold_list;                              /**< Held mutexes linked via mini_os_mutex::hold_node */
 #if MINI_OS_EVENT
     mini_os_uint32_t wait_mask;                                   /**< Expected event bits while parked on an event object */
+#endif
+#if MINI_OS_PERMISSION
+    mini_os_uint32_t thread_uid;                                  /**< Monotonic generation ID (prevents TCB-reuse permission theft) */
 #endif
 #if MINI_OS_FIND_BY_NAME
     mini_os_list_t g_list_node;                                   /**< Global name-registry node */

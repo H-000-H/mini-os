@@ -249,6 +249,7 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_STACK_OVERFLOW_CHECK` | `bool` / `n` | MSP stack sentinel (requires `mini-os-heap.ld`) |
 | `MINI_OS_USE_FPU` | `bool` / `y` | Lazy FPU context save on CM4F/CM7 (keep enabled under hard-float ABI) |
 | `MINI_OS_SPINLOCK` (+ `_ATOMIC`/`_YIELD`/`_NUM`) | `bool` / `y` | Header-only spinlock (falls back to IRQ masking when off; `_ATOMIC` is SMP-only) |
+| `MINI_OS_PERMISSION` (+ `_DIGEST_SIZE`) | `bool` / `n` | Per-object thread whitelist (`permission`), single global payload verify hook, `topic` pub-sub IPC, and zero-copy `mbox` IPC |
 | `ARCH` | *(derived)* | Core ID (`0`=M0/M0+, `1`=M3, `2`=M4, `3`=M7) derived from `PLATFORM_ARM_*`; **do not set manually** |
 
 ---
@@ -286,7 +287,7 @@ Enable `CONFIG_OS_MINI_OS=y` via `menuconfig` (or `.config` + reconfigure):
 
 ### 8.4 Build Integration
 
-When `OS_BACKEND=MINI_OS`, `lib/CMakeLists.txt` adds `lib/mini-os`, which declares `project(mini-os C ASM)` directly and conditionally compiles `src/event.c` and `src/timer.c` from `.config` (`CONFIG_MINI_OS_EVENT=y`, `CONFIG_MINI_OS_TIMER=y`).
+When `OS_BACKEND=MINI_OS`, `lib/CMakeLists.txt` adds `lib/mini-os`, which declares `project(mini-os C ASM)` directly and conditionally compiles `src/event.c`, `src/timer.c`, and `src/permission.c` + `src/topic.c` + `src/mbox.c` from `.config` (`CONFIG_MINI_OS_EVENT=y`, `CONFIG_MINI_OS_TIMER=y`, `CONFIG_MINI_OS_PERMISSION=y`).
 
 ---
 

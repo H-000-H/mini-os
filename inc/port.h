@@ -10,6 +10,7 @@
 extern "C"
 {
 #endif
+#include "minierr.h"
 #include <redef.h>
 typedef void (*svc_call_back)(mini_os_uint32_t* frame, void* arg);
 
@@ -49,6 +50,15 @@ void mini_os_psp_set(mini_os_uint32_t psp);
 /** @brief Write `CONTROL` register followed by `isb`. */
 void mini_os_set_control(mini_os_uint32_t control);
 
+/** @brief Return MINI_OS_TRUE when executing inside an active Cortex-M exception/ISR (`IPSR != 0`). */
+MINI_OS_STATIC_INLINE mini_os_bool_t mini_os_port_in_isr(void)
+{
+    mini_os_uint32_t ipsr = 0u;
+
+    __asm__ volatile("mrs %0, ipsr" : "=r"(ipsr));
+    return (ipsr != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+}
+
 /**
  * @brief Verify running Cortex-M CPUID part number matches compiled `MINI_OS_ARCH`.
  * @return MINI_OS_OK on match, MINI_OS_ERR_NOTSUPP on mismatch (also checked pre-main).
@@ -87,6 +97,49 @@ void mini_os_icache_invalidate_by_addr(void* addr, mini_os_uint32_t size);
  */
 mini_os_err_t mini_os_dcache_ops(void* addr, mini_os_uint32_t size, mini_os_uint32_t ops);
 #endif /* MINI_OS_ARCH == MINI_OS_ARCH_M7 */
+
+#if MINI_OS_PERMISSION
+/**
+ * @brief Future hardware MPU/PMP hook stubs (zero-cost no-ops until MPU port is enabled).
+ * @details Keeping these hooks in the port layer lets permission/topic/mbox enforce
+ *          software ACLs today and bind directly to hardware MPU regions later without
+ *          changing application code.
+ */
+MINI_OS_STATIC_INLINE mini_os_err_t mini_os_port_mpu_validate(const void* base, mini_os_size_t size)
+{
+    (void)base;
+    (void)size;
+    return MINI_OS_OK;
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_grant(const void* base, mini_os_size_t size, const void* thread, mini_os_uint8_t perm)
+{
+    (void)base;
+    (void)size;
+    (void)thread;
+    (void)perm;
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_revoke(const void* base, mini_os_size_t size, const void* thread)
+{
+    (void)base;
+    (void)size;
+    (void)thread;
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_window_open(const void* base, mini_os_size_t size, mini_os_uint8_t perm)
+{
+    (void)base;
+    (void)size;
+    (void)perm;
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_window_close(const void* base, mini_os_size_t size)
+{
+    (void)base;
+    (void)size;
+}
+#endif /* MINI_OS_PERMISSION */
 
 #ifdef __cplusplus
 }
