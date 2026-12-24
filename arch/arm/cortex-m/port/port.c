@@ -106,8 +106,24 @@ mini_os_uint8_t mini_os_svc_get_num(mini_os_uint32_t* frame)
     return num;
 }
 
+#if MINI_OS_MPU
+extern const mini_os_uint8_t __mini_os_syscalls_start[];
+extern const mini_os_uint8_t __mini_os_syscalls_end[];
+#endif
+
 void mini_os_svc_dispatch(mini_os_uint32_t* frame, svc_call_back cb, void* arg)
 {
+#if MINI_OS_MPU
+    if (frame != NULL && mini_os_svc_get_num(frame) == (mini_os_uint8_t)MINI_OS_SVC_RAISE_PRIVILEGE)
+    {
+        /* frame[5] = stacked LR (caller of mini_os_svc_raise_privilege); must lie in .mini_os_syscalls. */
+        mini_os_uint32_t caller_lr = frame[5] & ~1u;
+
+        if (caller_lr >= (mini_os_uint32_t)(mini_os_size_t)__mini_os_syscalls_start && caller_lr < (mini_os_uint32_t)(mini_os_size_t)__mini_os_syscalls_end)
+            mini_os_set_control(MINI_OS_CONTROL_REGISTER_PSP_PRIVILEGE);
+        return;
+    }
+#endif
     if (cb != NULL)
         cb(frame, arg);
 }

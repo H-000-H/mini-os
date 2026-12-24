@@ -10,6 +10,10 @@
 #include <list.h>
 #include <memory.h>
 #include <mini_config.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#include <permission.h>
+#endif
 #include <mutex.h>
 #include <port.h>
 #include <redef.h>
@@ -70,21 +74,42 @@ static mini_os_err_t mini_os_thread_start(mini_os_thread_t* thread)
 }
 
 static void mini_os_thread_entry_wrapper(void* param);
+#if MINI_OS_MPU
+static void mini_os_thread_unpriv_entry_wrapper(void (*entry)(void*), void* param);
+#endif
 
 /* Build initial Cortex-M exception + callee-saved frame growing down from stack top. */
-static void* mini_os_thread_stack_init(mini_os_uint8_t* stack_buf, mini_os_uint32_t stack_size, void* param)
+static void* mini_os_thread_stack_init_ex(mini_os_uint8_t* stack_buf, mini_os_uint32_t stack_size, void (*entry)(void*), void* param, mini_os_bool_t is_unprivileged)
 {
     volatile mini_os_uint32_t* sp = (volatile mini_os_uint32_t*)(stack_buf + stack_size);
-    *(--sp) = 0x01000000u;                                                          /* xPSR (Thumb bit) */
-    *(--sp) = (mini_os_uint32_t)(mini_os_size_t)mini_os_thread_entry_wrapper & ~1u; /* PC: halfword-aligned */
-    *(--sp) = 0xFFFFFFFFu;                                                         /* LR */
-    *(--sp) = 0u;
-    *(--sp) = 0u;
-    *(--sp) = 0u;
-    *(--sp) = 0u;
-    *(--sp) = (mini_os_uint32_t)(mini_os_size_t)param;                             /* R0: entry param */
+    *(--sp) = 0x01000000u; /* xPSR (Thumb bit) */
+#if MINI_OS_MPU
+    if (is_unprivileged != MINI_OS_FALSE)
+    {
+        *(--sp) = (mini_os_uint32_t)(mini_os_size_t)mini_os_thread_unpriv_entry_wrapper & ~1u;
+        *(--sp) = 0xFFFFFFFFu;
+        *(--sp) = 0u;
+        *(--sp) = 0u;
+        *(--sp) = 0u;
+        *(--sp) = (mini_os_uint32_t)(mini_os_size_t)param; /* R1: param */
+        *(--sp) = (mini_os_uint32_t)(mini_os_size_t)entry; /* R0: entry */
+    }
+    else
+#else
+    (void)entry;
+    (void)is_unprivileged;
+#endif
+    {
+        *(--sp) = (mini_os_uint32_t)(mini_os_size_t)mini_os_thread_entry_wrapper & ~1u; /* PC: halfword-aligned */
+        *(--sp) = 0xFFFFFFFFu;                                                         /* LR */
+        *(--sp) = 0u;
+        *(--sp) = 0u;
+        *(--sp) = 0u;
+        *(--sp) = 0u;
+        *(--sp) = (mini_os_uint32_t)(mini_os_size_t)param;                             /* R0: entry param */
+    }
 
-    *(--sp) = 0u;                                                                  /* R11..R4 */
+    *(--sp) = 0u;                                                                      /* R11..R4 */
     *(--sp) = 0u;
     *(--sp) = 0u;
     *(--sp) = 0u;
@@ -93,7 +118,10 @@ static void* mini_os_thread_stack_init(mini_os_uint8_t* stack_buf, mini_os_uint3
     *(--sp) = 0u;
     *(--sp) = 0u;
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
-    *(--sp) = 0u;                                                                  /* 0 = s16-s31 not stacked */
+    *(--sp) = 0u;                                                                      /* 0 = s16-s31 not stacked */
+#endif
+#if MINI_OS_MPU
+    *(--sp) = (is_unprivileged != MINI_OS_FALSE) ? MINI_OS_CONTROL_REGISTER_PSP_USER : MINI_OS_CONTROL_REGISTER_PSP_PRIVILEGE;
 #endif
     return (void*)sp;
 }
@@ -119,7 +147,13 @@ static mini_os_err_t mini_os_thread_init(mini_os_thread_t* thread, const char* n
     thread->state = MINI_OS_THREAD_STATE_INIT;
     thread->err = MINI_OS_OK;
 
-    thread->sp = mini_os_thread_stack_init((mini_os_uint8_t*)stack_buffer, stack_size, param);
+    thread->sp = mini_os_thread_stack_init_ex((mini_os_uint8_t*)stack_buffer, stack_size, entry, param, MINI_OS_FALSE);
+#if MINI_OS_MPU
+    thread->is_unprivileged = MINI_OS_FALSE;
+    thread->mpu_stack_rbar = 0u;
+    thread->mpu_stack_rasr = 0u;
+    MINI_OS_MEMSET(thread->mpu_regions, 0, sizeof(thread->mpu_regions));
+#endif
 #if MINI_OS_STACK_OVERFLOW_CHECK
     stack_buffer[0] = MINI_OS_STACK_MAGIC;
 #endif
@@ -259,6 +293,18 @@ static void mini_os_thread_entry_wrapper(void* param)
     mini_os_current_thread->entry(param);
     mini_os_thread_exit(MINI_OS_NULL);
 }
+
+#if MINI_OS_MPU
+/* Unprivileged wrapper: never touches kernel globals; exits via .mini_os_syscalls gate. */
+static void mini_os_thread_unpriv_entry_wrapper(void (*entry)(void*), void* param)
+{
+    entry(param);
+    (void)mini_os_syscall(MINI_OS_SYS_THREAD_EXIT, 0u, 0u, 0u, 0u);
+    for (;;)
+    {
+    }
+}
+#endif
 
 /* Reclaim unpinned corpses from idle: unlink and mark INVALID under IRQ lock,
  * then free outside the critical section to bound interrupt latency. */
@@ -487,6 +533,102 @@ mini_os_thread_t* mini_os_thread_create(const char* name, mini_os_uint32_t stack
     }
     return thread;
 }
+
+#if MINI_OS_MPU
+static mini_os_err_t mini_os_thread_configure_unprivileged(mini_os_thread_t* thread, mini_os_uint32_t stack_size, void (*entry)(void*), void* param, mini_os_uint32_t* stack_buffer)
+{
+    mini_os_mpu_region_t stack_reg;
+    mini_os_err_t        err;
+
+    err = mini_os_mpu_encode_region(stack_buffer, stack_size, MINI_OS_PERM_RW, MINI_OS_FALSE, &stack_reg);
+    if (err != MINI_OS_OK)
+        return err;
+    thread->is_unprivileged = MINI_OS_TRUE;
+    thread->mpu_stack_rbar = stack_reg.rbar;
+    thread->mpu_stack_rasr = stack_reg.rasr;
+    thread->sp = mini_os_thread_stack_init_ex((mini_os_uint8_t*)stack_buffer, stack_size, entry, param, MINI_OS_TRUE);
+#if MINI_OS_STACK_OVERFLOW_CHECK
+    stack_buffer[0] = MINI_OS_STACK_MAGIC;
+#endif
+    return MINI_OS_OK;
+}
+
+mini_os_thread_t* mini_os_thread_create_unprivileged(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param)
+{
+    mini_os_thread_t* thread;
+    mini_os_uint32_t* stack;
+    mini_os_size_t    aligned;
+
+    if (stack_size == 0u || priority >= MINI_OS_PRIORITY || entry == MINI_OS_NULL)
+        return MINI_OS_NULL;
+    if (stack_size < MINI_OS_THREAD_MIN_STACK_SIZE)
+        stack_size = MINI_OS_THREAD_MIN_STACK_SIZE;
+    aligned = mini_os_mpu_align_size(stack_size);
+    if (aligned < stack_size)
+        return MINI_OS_NULL;
+
+    thread = (mini_os_thread_t*)mini_os_malloc(sizeof(mini_os_thread_t));
+    if (thread == MINI_OS_NULL)
+        return MINI_OS_NULL;
+
+    stack = (mini_os_uint32_t*)mini_os_malloc_aligned(aligned, aligned);
+    if (stack == MINI_OS_NULL)
+    {
+        (void)mini_os_free(thread);
+        return MINI_OS_NULL;
+    }
+
+    if (mini_os_thread_init(thread, name, aligned, priority, entry, param, stack) != MINI_OS_OK ||
+        mini_os_thread_configure_unprivileged(thread, (mini_os_uint32_t)aligned, entry, param, stack) != MINI_OS_OK)
+    {
+        (void)mini_os_free(stack);
+        (void)mini_os_free(thread);
+        return MINI_OS_NULL;
+    }
+    if (mini_os_thread_start(thread) != MINI_OS_OK)
+    {
+        (void)mini_os_free(stack);
+        (void)mini_os_free(thread);
+        return MINI_OS_NULL;
+    }
+    return thread;
+}
+
+mini_os_thread_t* mini_os_thread_create_unprivileged_static(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param, mini_os_uint32_t* stack_buffer,
+                                                              mini_os_thread_t* task_buffer)
+{
+    if (task_buffer == MINI_OS_NULL || stack_buffer == MINI_OS_NULL || entry == MINI_OS_NULL || priority >= MINI_OS_PRIORITY || stack_size < MINI_OS_THREAD_MIN_STACK_SIZE)
+        return MINI_OS_NULL;
+    if (mini_os_thread_init(task_buffer, name, stack_size, priority, entry, param, stack_buffer) != MINI_OS_OK)
+        return MINI_OS_NULL;
+    if (mini_os_thread_configure_unprivileged(task_buffer, stack_size, entry, param, stack_buffer) != MINI_OS_OK)
+        return MINI_OS_NULL;
+    if (mini_os_thread_start(task_buffer) != MINI_OS_OK)
+        return MINI_OS_NULL;
+    return task_buffer;
+}
+
+void mini_os_thread_fault_terminate(mini_os_thread_t* thread)
+{
+    if (thread == MINI_OS_NULL)
+        return;
+    (void)mini_os_mutex_kill_held(thread);
+    mini_os_remove_thread_from_ready_running_list(thread);
+    mini_os_sync_wait_ref_drop_all(thread);
+#if MINI_OS_THREAD_DEADLINE
+    mini_os_dl_thread_release(thread);
+#endif
+    thread->state = MINI_OS_THREAD_STATE_TERMINATED;
+#if MINI_OS_THREAD_DETACH
+    thread->is_terminated = MINI_OS_TRUE;
+    thread->exit_retval = (void*)(mini_os_size_t)MINI_OS_ERR_PERM;
+    if (thread->join_wait_sem != MINI_OS_NULL)
+        (void)mini_os_semaphore_give(thread->join_wait_sem);
+#endif
+    mini_os_defunct_list_insert(thread);
+    (void)mini_os_yield_trigger();
+}
+#endif /* MINI_OS_MPU */
 
 /* Detach a BLOCKED thread from its sync wait list (recomputing mutex PI) and time wheel. Caller holds IRQ lock. */
 static void mini_os_thread_unlink_blocked(mini_os_thread_t* thread)

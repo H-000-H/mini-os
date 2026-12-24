@@ -18,6 +18,7 @@ if [ "$1" = "--list" ]; then
 06  event bitmap
 07  timer & concurrency stress
 08  permission whitelist, topic pub-sub & zero-copy mbox
+09  hardware MPU sandbox, SVC gate & MemManage isolation
 MSG
     exit 0
 fi
@@ -25,7 +26,7 @@ fi
 SEL=""
 for a in "$@"; do
     case "$a" in
-        [0-8]|0[0-8]) SEL="${SEL:+$SEL,}$(printf '%02d' "$a")" ;;
+        [0-9]|0[0-9]) SEL="${SEL:+$SEL,}$(printf '%02d' "$((10#$a))")" ;;
         *) echo "unknown phase: $a (use --list)"; exit 2 ;;
     esac
 done

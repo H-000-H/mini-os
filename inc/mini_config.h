@@ -475,4 +475,29 @@
 #define MINI_OS_PERMISSION_ALIGN 8u
 #endif
 
+/* Hardware ARMv7-M MPU + unprivileged thread sandbox + SVC gate + MemManage isolation (M3/M4/M7 only). */
+#ifdef CONFIG_MINI_OS_MPU
+#define MINI_OS_MPU CONFIG_MINI_OS_MPU
+#elif defined(MINI_OS_MPU)
+/* external override */
+#else
+#define MINI_OS_MPU 0
+#endif
+
+#if MINI_OS_MPU
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
+#error "MINI_OS_MPU: Cortex-M0/M0+ has no ARMv7-M MPU; use MINI_OS_PERMISSION software mode"
+#endif
+#endif
+
+#ifdef CONFIG_MINI_OS_MPU_REGION_SLOTS
+#define MINI_OS_MPU_REGION_SLOTS CONFIG_MINI_OS_MPU_REGION_SLOTS
+#elif defined(MINI_OS_MPU_REGION_SLOTS)
+/* external override */
+#else
+#define MINI_OS_MPU_REGION_SLOTS 5u /**< Dynamic per-thread MPU slots (hardware regions 3..7) */
+#endif
+
+#define MINI_OS_SVC_RAISE_PRIVILEGE 0xFEu /**< Reserved SVC immediate for .mini_os_syscalls gate */
+
 #endif /* MINI_CONFIG_H */

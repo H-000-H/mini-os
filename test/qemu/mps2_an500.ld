@@ -27,6 +27,10 @@ SECTIONS
 
     .text : {
         *(.text*)
+        . = ALIGN(4);
+        __mini_os_syscalls_start = .;
+        KEEP(*(.mini_os_syscalls*))
+        __mini_os_syscalls_end = .;
         *(.rodata*)
         . = ALIGN(4);
         _etext = .;

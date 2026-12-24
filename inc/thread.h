@@ -96,6 +96,19 @@ struct mini_os_thread
 #if MINI_OS_PERMISSION
     mini_os_uint32_t thread_uid;                                  /**< Monotonic generation ID (prevents TCB-reuse permission theft) */
 #endif
+#if MINI_OS_MPU
+    mini_os_uint32_t       mpu_stack_rbar;                        /**< Region 2 RBAR for thread PSP stack */
+    mini_os_uint32_t       mpu_stack_rasr;                        /**< Region 2 RASR for thread PSP stack */
+    struct
+    {
+        mini_os_uint32_t rbar;
+        mini_os_uint32_t rasr;
+        const void*      base;
+        mini_os_size_t   size;
+        mini_os_uint8_t  perm;
+        mini_os_bool_t   in_use;
+    } mpu_regions[MINI_OS_MPU_REGION_SLOTS];                      /**< Regions 3..7 dynamic per-thread MPU slots */
+#endif
 #if MINI_OS_FIND_BY_NAME
     mini_os_list_t g_list_node;                                   /**< Global name-registry node */
 #endif
@@ -139,6 +152,9 @@ struct mini_os_thread
     mini_os_bool_t is_detach;                                     /**< MINI_OS_TRUE if idle reaps corpse; MINI_OS_FALSE if pinned for join */
     mini_os_bool_t is_joining;                                    /**< MINI_OS_TRUE while a joiner is actively waiting */
     mini_os_bool_t is_terminated;                                 /**< MINI_OS_TRUE once exited */
+#endif
+#if MINI_OS_MPU
+    mini_os_bool_t is_unprivileged;                               /**< MINI_OS_TRUE for hardware-sandboxed Thread/PSP mode */
 #endif
     // clang-format on
 };
@@ -209,6 +225,31 @@ MINI_OS_STATIC_INLINE mini_os_uint32_t* mini_os_stack_create(mini_os_size_t size
  * @note Starts immediately (INIT -> READY) and preempts the caller if higher priority.
  */
 mini_os_thread_t* mini_os_thread_create(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param);
+
+#if MINI_OS_MPU
+/**
+ * @brief Create and start an unprivileged (hardware MPU-sandboxed) heap-backed thread
+ * @param[in] name Thread name (MINI_OS_NULL for empty)
+ * @param[in] stack_size Stack size in bytes (rounded up to power-of-2 >= 32 and aligned to size)
+ * @param[in] priority Base priority (0 .. MINI_OS_PRIORITY - 1; 0 is highest)
+ * @param[in] entry Thread entry function
+ * @param[in] param Argument passed to entry
+ * @return Thread handle on success, MINI_OS_NULL on invalid arguments or allocation failure
+ */
+mini_os_thread_t* mini_os_thread_create_unprivileged(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param);
+
+/**
+ * @brief Create and start an unprivileged (hardware MPU-sandboxed) thread over caller-provided storage
+ * @note stack_size must be a power of 2 (>= 32) and stack_buffer must be aligned to stack_size.
+ */
+mini_os_thread_t* mini_os_thread_create_unprivileged_static(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param, mini_os_uint32_t* stack_buffer,
+                                                              mini_os_thread_t* task_buffer);
+
+/**
+ * @brief Forcibly terminate a thread faulted by hardware MemManage (kernel internal; caller holds IRQ lock).
+ */
+void mini_os_thread_fault_terminate(mini_os_thread_t* thread);
+#endif /* MINI_OS_MPU */
 
 /**
  * @brief Delete a live heap-backed thread

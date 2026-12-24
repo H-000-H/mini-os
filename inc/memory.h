@@ -116,6 +116,13 @@ mini_os_err_t mini_os_memory_deinit(mini_os_memory_t* pool);
 void* mini_os_memory_alloc(mini_os_memory_t* pool, mini_os_size_t size);
 
 /**
+ * @brief Allocate a block of at least @p size bytes aligned to power-of-2 @p align.
+ * @return Aligned payload pointer, or MINI_OS_NULL on invalid args or exhaustion.
+ * @note Returned pointer is freed with standard mini_os_memory_free().
+ */
+void* mini_os_memory_alloc_aligned(mini_os_memory_t* pool, mini_os_size_t align, mini_os_size_t size);
+
+/**
  * @brief Free a block allocated from @p pool and coalesce adjacent free blocks.
  * @return MINI_OS_OK, or MINI_OS_ERR_INVAL on NULL/foreign/misaligned/double-freed @p ptr.
  */
@@ -159,6 +166,13 @@ mini_os_err_t mini_os_memory_reset_peak(mini_os_memory_t* pool);
  *       falling back to the heap freelist when the target class is exhausted.
  */
 void* mini_os_malloc(mini_os_size_t size);
+
+/**
+ * @brief Allocate @p size bytes aligned to power-of-2 @p align from the global heap.
+ * @return Aligned payload pointer, or MINI_OS_NULL on invalid args, uninitialized heap, or OOM.
+ * @note Returned pointer is freed with standard mini_os_free().
+ */
+void* mini_os_malloc_aligned(mini_os_size_t align, mini_os_size_t size);
 
 /**
  * @brief Free a pointer returned by mini_os_malloc() or mini_os_calloc().

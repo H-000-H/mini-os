@@ -28,6 +28,10 @@ void pendsv_handler(void);
 
 void svc_handler(void);
 
+#if MINI_OS_MPU
+void memmanage_handler(void);
+#endif
+
 void mini_os_start_first_thread(void);
 
 void mini_os_yield_trigger(void);
@@ -47,17 +51,19 @@ mini_os_err_t mini_os_nvic_set_priority(mini_os_uint32_t irq, mini_os_uint32_t p
 /** @brief Write Process Stack Pointer (`PSP`). */
 void mini_os_psp_set(mini_os_uint32_t psp);
 
+/** @brief Read `CONTROL` register. */
+mini_os_uint32_t mini_os_control_get(void);
+
 /** @brief Write `CONTROL` register followed by `isb`. */
 void mini_os_set_control(mini_os_uint32_t control);
 
 /** @brief Return MINI_OS_TRUE when executing inside an active Cortex-M exception/ISR (`IPSR != 0`). */
-MINI_OS_STATIC_INLINE mini_os_bool_t mini_os_port_in_isr(void)
-{
-    mini_os_uint32_t ipsr = 0u;
+mini_os_bool_t mini_os_port_in_isr(void);
 
-    __asm__ volatile("mrs %0, ipsr" : "=r"(ipsr));
-    return (ipsr != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
-}
+#if MINI_OS_MPU
+/** @brief Execute `svc #MINI_OS_SVC_RAISE_PRIVILEGE` from `.mini_os_syscalls` (implemented in port.S). */
+void mini_os_svc_raise_privilege(void);
+#endif
 
 /**
  * @brief Verify running Cortex-M CPUID part number matches compiled `MINI_OS_ARCH`.
@@ -99,6 +105,40 @@ mini_os_err_t mini_os_dcache_ops(void* addr, mini_os_uint32_t size, mini_os_uint
 #endif /* MINI_OS_ARCH == MINI_OS_ARCH_M7 */
 
 #if MINI_OS_PERMISSION
+#if MINI_OS_MPU
+#include <mpu.h>
+
+MINI_OS_STATIC_INLINE mini_os_err_t mini_os_port_mpu_validate(const void* base, mini_os_size_t size)
+{
+    mini_os_mpu_region_t dummy;
+
+    return mini_os_mpu_encode_region(base, size, 1u, MINI_OS_FALSE, &dummy);
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_grant(const void* base, mini_os_size_t size, const void* thread, mini_os_uint8_t perm)
+{
+    if (base != MINI_OS_NULL && size >= 32u)
+        (void)mini_os_mpu_thread_grant((struct mini_os_thread*)(mini_os_size_t)thread, base, size, perm);
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_revoke(const void* base, mini_os_size_t size, const void* thread)
+{
+    if (base != MINI_OS_NULL && size >= 32u)
+        mini_os_mpu_thread_revoke((struct mini_os_thread*)(mini_os_size_t)thread, base, size);
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_window_open(const void* base, mini_os_size_t size, mini_os_uint8_t perm)
+{
+    if (base != MINI_OS_NULL && size >= 32u)
+        mini_os_mpu_window_open_current(base, size, perm);
+}
+
+MINI_OS_STATIC_INLINE void mini_os_port_mpu_window_close(const void* base, mini_os_size_t size)
+{
+    if (base != MINI_OS_NULL && size >= 32u)
+        mini_os_mpu_window_close_current(base, size);
+}
+#else
 /**
  * @brief Future hardware MPU/PMP hook stubs (zero-cost no-ops until MPU port is enabled).
  * @details Keeping these hooks in the port layer lets permission/topic/mbox enforce
@@ -139,6 +179,7 @@ MINI_OS_STATIC_INLINE void mini_os_port_mpu_window_close(const void* base, mini_
     (void)base;
     (void)size;
 }
+#endif /* MINI_OS_MPU */
 #endif /* MINI_OS_PERMISSION */
 
 #ifdef __cplusplus

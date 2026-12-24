@@ -9,6 +9,9 @@
 #include "minierr.h"
 #include <list.h>
 #include <mini_config.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#endif
 #include <port.h>
 #include <redef.h>
 #include <semaphore.h>
@@ -241,6 +244,9 @@ mini_os_err_t mini_os_schedule_switch(void)
 #endif
     next_thread->state = MINI_OS_THREAD_STATE_RUNNING;
     mini_os_current_thread = next_thread;
+#if MINI_OS_MPU
+    mini_os_mpu_switch_thread(next_thread);
+#endif
     return MINI_OS_OK;
 }
 

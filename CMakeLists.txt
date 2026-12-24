@@ -87,6 +87,20 @@ else()
     message(STATUS "mini-os: permission & guarded IPC OFF")
 endif()
 
+set(MINI_OS_BUILD_MPU ON)
+if(EXISTS "${MINI_TREE_CONFIG}")
+    file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_mpu REGEX "^CONFIG_MINI_OS_MPU=y$")
+    if(NOT _mini_os_mpu)
+        set(MINI_OS_BUILD_MPU OFF)
+    endif()
+endif()
+if(MINI_OS_BUILD_MPU)
+    list(APPEND MINI_OS_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/mpu.c)
+    message(STATUS "mini-os: hardware MPU isolation ON (CONFIG_MINI_OS_MPU)")
+else()
+    message(STATUS "mini-os: hardware MPU isolation OFF")
+endif()
+
 add_library(${CMAKE_PROJECT_NAME}
     STATIC ${MINI_OS_SRC}
 )

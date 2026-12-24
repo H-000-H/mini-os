@@ -19,6 +19,10 @@
     .extern g_svc_arg
     .extern mini_os_svc_dispatch
     .extern mini_os_yield_trigger
+#if MINI_OS_MPU
+    .extern mini_os_mpu_memmanage_c
+    .weak   Fault_Handler
+#endif
     .equ    MINI_OS_EXC_RETURN_THREAD_PSP, 0xFFFFFFFD  @ Return to Thread mode using PSP
     .equ    NVIC_ICSR,                      0xE000ED04
     .equ    NVIC_PENDSVSET,                 (1u<<28)
@@ -123,6 +127,10 @@ pendsv_handler:
     moveq   r3, #1
     stmdb   r0!, {r3}
 #endif
+#if MINI_OS_MPU
+    mrs     r3, control
+    stmdb   r0!, {r3}
+#endif
 #endif
     str     r0, [r1]                @ current->sp = r0
 
@@ -155,6 +163,13 @@ pendsv_handler:
     mov     r11, r7
     ldmia   r0!, {r4-r7}
 #else
+#if MINI_OS_MPU
+    ldmia   r0!, {r3}               @ Restore saved CONTROL (preserve SPSEL=1, mask out FPCA)
+    and     r3, r3, #3
+    orr     r3, r3, #2
+    msr     control, r3
+    isb
+#endif
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     ldmia   r0!, {r3}               @ r3 = saved FP flag
     cmp     r3, #0
@@ -207,6 +222,13 @@ mini_os_start_first_thread:
     mov     r11, r7
     ldmia   r0!, {r4-r7}
 #else
+#if MINI_OS_MPU
+    ldmia   r0!, {r3}               @ Initial CONTROL (2 = priv, 3 = unpriv)
+    and     r3, r3, #3
+    orr     r3, r3, #2
+    msr     control, r3
+    isb
+#endif
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     ldmia   r0!, {r3}               @ Initial FP flag is 0
     cmp     r3, #0
@@ -302,6 +324,13 @@ mini_os_psp_set:
     msr     psp, r0
     bx      lr
 
+    .global mini_os_control_get
+    .thumb_func
+    .type mini_os_control_get, %function
+mini_os_control_get:
+    mrs     r0, control
+    bx      lr
+
     .global mini_os_set_control
     .thumb_func
     .type mini_os_set_control, %function
@@ -309,6 +338,28 @@ mini_os_set_control:
     msr     control, r0
     isb
     bx      lr
+
+    .global mini_os_port_in_isr
+    .thumb_func
+    .type mini_os_port_in_isr, %function
+mini_os_port_in_isr:
+    mrs     r0, ipsr
+    cmp     r0, #0
+    beq     .Lnot_in_isr
+    movs    r0, #1
+    bx      lr
+.Lnot_in_isr:
+    movs    r0, #0
+    bx      lr
+
+#if MINI_OS_MPU
+    .global mini_os_svc_raise_privilege
+    .thumb_func
+    .type mini_os_svc_raise_privilege, %function
+mini_os_svc_raise_privilege:
+    svc     #MINI_OS_SVC_RAISE_PRIVILEGE
+    bx      lr
+#endif
 
 @ SVC entry: pass active stack frame (r0), g_svc_cb (r1), and g_svc_arg (r2) to C.
     .global svc_handler
@@ -336,6 +387,35 @@ svc_handler:
     push    {r1, lr}                @ Preserve EXC_RETURN across bl (even reg count keeps 8B align)
     bl      mini_os_svc_dispatch
     pop     {r1, pc}                @ Load EXC_RETURN into PC to return from exception
+
+#if MINI_OS_MPU
+@ MemManage exception handler: isolates unprivileged thread MPU faults without crashing kernel.
+    .global memmanage_handler
+    .thumb_func
+    .type memmanage_handler, %function
+memmanage_handler:
+    tst     lr, #4                  @ EXC_RETURN bit 2: 1 = PSP, 0 = MSP
+    beq     .Lmm_use_msp
+    mrs     r0, psp
+    b       .Lmm_call
+.Lmm_use_msp:
+    mrs     r0, msp
+.Lmm_call:
+    mov     r1, lr
+    push    {r1, lr}
+    bl      mini_os_mpu_memmanage_c
+    cmp     r0, #0
+    beq     .Lmm_escalate
+    pop     {r1, pc}
+.Lmm_escalate:
+    pop     {r1, lr}
+    ldr     r0, =Fault_Handler
+    cmp     r0, #0
+    beq     .Lmm_halt
+    bx      r0
+.Lmm_halt:
+    b       .Lmm_halt
+#endif
 
 @ Cortex-M7 L1 cache maintenance (32-byte lines; CMSIS / RT-Thread / Zephyr sequences).
 #if MINI_OS_ARCH == MINI_OS_ARCH_M7

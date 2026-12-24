@@ -7,6 +7,9 @@
 #include "minierr.h"
 #include <memory.h>
 #include <mini_config.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#endif
 #include <mutex.h>
 #include <obj.h>
 #include <permission.h>
@@ -100,9 +103,6 @@ static mini_os_uint32_t mini_os_topic_next_seq(mini_os_uint32_t seq)
 
 static mini_os_err_t mini_os_topic_init(mini_os_topic_t* topic, const char* name, mini_os_size_t msg_size, mini_os_verify_mode_t verify_mode, void* data_base, mini_os_bool_t heap_owned)
 {
-    if (mini_os_port_mpu_validate(data_base, msg_size) != MINI_OS_OK)
-        return MINI_OS_ERR_INVAL;
-
     mini_os_set_name(topic->name, name, MINI_OS_TOPIC_NAME_LEN);
     (void)mini_os_mutex_create_static(&topic->lock, MINI_OS_NULL);
     (void)mini_os_mutex_enable_kill(&topic->lock);

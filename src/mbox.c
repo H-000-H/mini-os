@@ -8,6 +8,9 @@
 #include <mbox.h>
 #include <memory.h>
 #include <mini_config.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#endif
 #include <mutex.h>
 #include <obj.h>
 #include <permission.h>
@@ -128,10 +131,21 @@ static mini_os_bool_t mini_os_mbox_wake_receivers(mini_os_mbox_t* mbox, mini_os_
     return MINI_OS_FALSE;
 }
 
+static mini_os_size_t mini_os_mbox_region_size(const mini_os_mbox_t* mbox)
+{
+#if MINI_OS_MPU
+    return mini_os_mpu_align_size(mbox->buf_size);
+#else
+    return mbox->buf_size;
+#endif
+}
+
 static mini_os_err_t mini_os_mbox_init(mini_os_mbox_t* mbox, const char* name, mini_os_size_t buf_size, mini_os_verify_mode_t verify_mode, void* buf_base, mini_os_bool_t heap_owned)
 {
-    if (mini_os_port_mpu_validate(buf_base, buf_size) != MINI_OS_OK)
+#if MINI_OS_MPU
+    if (mini_os_port_mpu_validate(buf_base, mini_os_mpu_align_size(buf_size)) != MINI_OS_OK)
         return MINI_OS_ERR_INVAL;
+#endif
 
     mini_os_set_name(mbox->name, name, MINI_OS_MBOX_NAME_LEN);
     (void)mini_os_mutex_create_static(&mbox->lock, MINI_OS_NULL);
@@ -166,7 +180,17 @@ mini_os_mbox_t* mini_os_mbox_create(const char* name, mini_os_size_t buf_size, m
     if (mbox == MINI_OS_NULL)
         return MINI_OS_NULL;
 
+#if MINI_OS_MPU
+    {
+        mini_os_size_t mpu_sz = mini_os_mpu_align_size(buf_size);
+
+        data_buf = mini_os_malloc_aligned(mpu_sz, mpu_sz);
+        if (data_buf != MINI_OS_NULL)
+            MINI_OS_MEMSET(data_buf, 0, mpu_sz);
+    }
+#else
     data_buf = mini_os_calloc(1u, buf_size);
+#endif
     if (data_buf == MINI_OS_NULL)
     {
         (void)mini_os_free(mbox);
@@ -380,7 +404,7 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
             mbox->payload_len = 0u;
             mini_os_irq_restore(irq);
 
-            mini_os_port_mpu_window_open(mbox->buf_base, mbox->buf_size, MINI_OS_PERM_RW);
+            mini_os_port_mpu_window_open(mbox->buf_base, mini_os_mbox_region_size(mbox), MINI_OS_PERM_RW);
             *out_buf = mbox->buf_base;
             mini_os_mbox_lock_leave(mbox);
             err = MINI_OS_OK;
@@ -490,7 +514,7 @@ mini_os_err_t mini_os_mbox_post(mini_os_mbox_t* mbox, mini_os_size_t payload_len
     if (mini_os_permission_check_current(&mbox->obj, MINI_OS_PERM_WRITE) != MINI_OS_OK)
         revoked = MINI_OS_TRUE;
 
-    mini_os_port_mpu_window_close(mbox->buf_base, mbox->buf_size);
+    mini_os_port_mpu_window_close(mbox->buf_base, mini_os_mbox_region_size(mbox));
 
     if (revoked != MINI_OS_FALSE)
     {
@@ -637,7 +661,7 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
             mbox->target_uid = 0u;
             mini_os_irq_restore(irq);
 
-            mini_os_port_mpu_window_open(mbox->buf_base, mbox->buf_size, MINI_OS_PERM_READ);
+            mini_os_port_mpu_window_open(mbox->buf_base, mini_os_mbox_region_size(mbox), MINI_OS_PERM_READ);
             *out_buf = mbox->buf_base;
             if (out_len != MINI_OS_NULL)
                 *out_len = mbox->payload_len;
@@ -738,7 +762,7 @@ mini_os_err_t mini_os_mbox_release(mini_os_mbox_t* mbox)
         return MINI_OS_ERR_PERM;
     }
 
-    mini_os_port_mpu_window_close(mbox->buf_base, mbox->buf_size);
+    mini_os_port_mpu_window_close(mbox->buf_base, mini_os_mbox_region_size(mbox));
 
     if (prior_state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED)
     {

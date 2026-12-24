@@ -4,10 +4,14 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "mini_config.h"
 #include "schedule.h"
 
 void pendsv_handler(void);
 void svc_handler(void);
+#if MINI_OS_MPU
+void memmanage_handler(void);
+#endif
 
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
 
@@ -175,7 +179,11 @@ void (*const g_vectors[])(void) = {
     Reset_Handler,
     Fault_Handler, /* NMI */
     Fault_Handler, /* HardFault */
+#if MINI_OS_MPU
+    (void (*)(void))memmanage_handler, /* MemManage */
+#else
     Fault_Handler, /* MemManage */
+#endif
     Fault_Handler, /* BusFault */
     Fault_Handler, /* UsageFault */
     0, 0, 0, 0,

@@ -89,6 +89,73 @@ static mini_os_buffer_freelist_config_t* mini_os_memory_freelist_alloc(struct mi
     return MINI_OS_NULL;
 }
 
+/* Freelist search returning a payload aligned to power-of-2 `align` (>= 8). */
+static mini_os_buffer_freelist_config_t* mini_os_memory_freelist_alloc_aligned(struct mini_os_memory* pool, mini_os_size_t align, mini_os_size_t size)
+{
+    mini_os_list_t* node;
+
+    if (align < MINI_OS_MEMORY_ALIGN_SIZE)
+        align = MINI_OS_MEMORY_ALIGN_SIZE;
+    if ((align & (align - 1u)) != 0u)
+        return MINI_OS_NULL;
+    size = MINI_OS_MEMORY_ALIGN_UP(size, MINI_OS_MEMORY_ALIGN_SIZE);
+
+    for (node = pool->free_list.next; node != &pool->free_list; node = node->next)
+    {
+        mini_os_buffer_freelist_config_t* it = mini_os_container_of(node, mini_os_buffer_freelist_config_t, node);
+        mini_os_uint8_t*                  payload_start = (mini_os_uint8_t*)it + MINI_OS_MEMORY_HDR_SIZE;
+        mini_os_uint8_t*                  block_end = payload_start + it->size;
+        mini_os_size_t                    aligned_addr = MINI_OS_MEMORY_ALIGN_UP((mini_os_size_t)payload_start, align);
+        mini_os_uint8_t*                  aligned_payload = (mini_os_uint8_t*)aligned_addr;
+        mini_os_size_t                    prefix_bytes;
+        mini_os_size_t                    remain;
+        mini_os_buffer_freelist_config_t* alloc_blk;
+
+        if (aligned_payload != payload_start)
+        {
+            prefix_bytes = (mini_os_size_t)(aligned_payload - payload_start);
+            if (prefix_bytes < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+                aligned_payload += align;
+        }
+        if (aligned_payload + size > block_end || aligned_payload < payload_start)
+            continue;
+
+        pool->free_size -= MINI_OS_MEMORY_HDR_SIZE + it->size;
+        mini_os_list_remove(&it->node);
+
+        if (aligned_payload == payload_start)
+        {
+            alloc_blk = it;
+        }
+        else
+        {
+            prefix_bytes = (mini_os_size_t)(aligned_payload - payload_start);
+            alloc_blk = (mini_os_buffer_freelist_config_t*)(aligned_payload - MINI_OS_MEMORY_HDR_SIZE);
+            it->size = prefix_bytes - MINI_OS_MEMORY_HDR_SIZE;
+            mini_os_list_init(&it->node);
+            mini_os_memory_freelist_push(pool, it);
+        }
+
+        remain = (mini_os_size_t)(block_end - (aligned_payload + size));
+        if (remain >= MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+        {
+            mini_os_buffer_freelist_config_t* split = (mini_os_buffer_freelist_config_t*)(aligned_payload + size);
+
+            split->size = remain - MINI_OS_MEMORY_HDR_SIZE;
+            mini_os_list_init(&split->node);
+            mini_os_memory_freelist_push(pool, split);
+            alloc_blk->size = size;
+        }
+        else
+        {
+            alloc_blk->size = size + remain;
+        }
+        alloc_blk->magic = MINI_OS_MEMORY_MAGIC_ALLOC;
+        return alloc_blk;
+    }
+    return MINI_OS_NULL;
+}
+
 /* Validate header magic/alignment (rejects double-free or corruption) and coalesce. */
 static mini_os_bool_t mini_os_memory_freelist_free(struct mini_os_memory* pool, void* ptr)
 {
@@ -379,6 +446,25 @@ void* mini_os_memory_alloc(mini_os_memory_t* pool, mini_os_size_t size)
     return ptr;
 }
 
+void* mini_os_memory_alloc_aligned(mini_os_memory_t* pool, mini_os_size_t align, mini_os_size_t size)
+{
+    void*                             ptr = MINI_OS_NULL;
+    mini_os_buffer_freelist_config_t* blk;
+    mini_os_irq_t                     lock_state;
+
+    if (pool == MINI_OS_NULL || size == 0u || align == 0u || (align & (align - 1u)) != 0u)
+        return MINI_OS_NULL;
+    lock_state = mini_os_irq_save();
+    blk = mini_os_memory_freelist_alloc_aligned(pool, align, size);
+    if (blk != MINI_OS_NULL)
+    {
+        ptr = (mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE;
+        mini_os_memory_count_alloc(pool);
+    }
+    mini_os_irq_restore(lock_state);
+    return ptr;
+}
+
 mini_os_err_t mini_os_memory_free(mini_os_memory_t* pool, void* ptr)
 {
     mini_os_irq_t   lock_state;
@@ -512,6 +598,25 @@ static void* mini_os_slab_static_alloc(mini_os_size_t size)
     return ptr;
 }
 
+void* mini_os_memory_alloc_aligned(mini_os_memory_t* pool, mini_os_size_t align, mini_os_size_t size)
+{
+    void*                             ptr = MINI_OS_NULL;
+    mini_os_buffer_freelist_config_t* blk;
+    mini_os_irq_t                     lock_state;
+
+    if (pool == MINI_OS_NULL || size == 0u || align == 0u || (align & (align - 1u)) != 0u)
+        return MINI_OS_NULL;
+    lock_state = mini_os_irq_save();
+    blk = mini_os_memory_freelist_alloc_aligned(pool, align, size);
+    if (blk != MINI_OS_NULL)
+    {
+        ptr = (mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE;
+        mini_os_memory_count_alloc(pool);
+    }
+    mini_os_irq_restore(lock_state);
+    return ptr;
+}
+
 static mini_os_int32_t mini_os_slab_static_free(void* ptr)
 {
     mini_os_irq_t   irq = mini_os_irq_save();
@@ -581,6 +686,15 @@ void* mini_os_malloc(mini_os_size_t size)
     if (s_mini_os_heap_ready != MINI_OS_TRUE)
         return MINI_OS_NULL;
     return mini_os_memory_alloc(&s_mini_os_heap_pool, size);
+}
+
+void* mini_os_malloc_aligned(mini_os_size_t align, mini_os_size_t size)
+{
+    if (size == 0u || align == 0u || (align & (align - 1u)) != 0u)
+        return MINI_OS_NULL;
+    if (s_mini_os_heap_ready != MINI_OS_TRUE)
+        return MINI_OS_NULL;
+    return mini_os_memory_alloc_aligned(&s_mini_os_heap_pool, align, size);
 }
 
 mini_os_err_t mini_os_free(void* ptr)
