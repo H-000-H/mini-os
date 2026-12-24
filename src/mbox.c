@@ -98,6 +98,43 @@ static mini_os_err_t mini_os_mbox_verify_locked(mini_os_mbox_t* mbox)
     return MINI_OS_OK;
 }
 
+/* If the active holder exited, was deleted, or fault-terminated without releasing,
+ * recover the mailbox cleanly so it does not stay permanently wedged. Caller holds mbox->lock. */
+static void mini_os_mbox_reclaim_dead_holder_locked(mini_os_mbox_t* mbox)
+{
+    mini_os_thread_t* holder;
+    mini_os_uint8_t   st;
+    mini_os_bool_t    alive;
+    mini_os_irq_t     irq;
+
+    irq = mini_os_irq_save();
+    st = mbox->state;
+    holder = mbox->holder_thread;
+    alive = (holder != MINI_OS_NULL && holder->state != MINI_OS_THREAD_STATE_TERMINATED && holder->state != MINI_OS_THREAD_STATE_INVALID && holder->thread_uid == mbox->holder_uid) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    if ((st != (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING && st != (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) || alive != MINI_OS_FALSE)
+    {
+        mini_os_irq_restore(irq);
+        return;
+    }
+    mbox->holder_thread = MINI_OS_NULL;
+    mbox->holder_uid = 0u;
+    mbox->payload_len = 0u;
+    mini_os_irq_restore(irq);
+
+    if (st == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED && mini_os_mbox_verify_locked(mbox) == MINI_OS_OK)
+    {
+        irq = mini_os_irq_save();
+        mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
+        mini_os_irq_restore(irq);
+    }
+    else
+    {
+        irq = mini_os_irq_save();
+        mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT;
+        mini_os_irq_restore(irq);
+    }
+}
+
 /* Wake oldest waiter on wait_list. Caller holds IRQ lock. */
 static mini_os_bool_t mini_os_mbox_wake_one(mini_os_list_t* wait_list)
 {
@@ -253,6 +290,13 @@ static mini_os_err_t mini_os_mbox_delete_common(mini_os_mbox_t* mbox, mini_os_bo
         return perm_err;
 
     irq = mini_os_irq_save();
+    if ((mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING || mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) &&
+        (mbox->holder_thread == MINI_OS_NULL || mbox->holder_thread->state == MINI_OS_THREAD_STATE_TERMINATED || mbox->holder_thread->state == MINI_OS_THREAD_STATE_INVALID || mbox->holder_thread->thread_uid != mbox->holder_uid))
+    {
+        mbox->holder_thread = MINI_OS_NULL;
+        mbox->holder_uid = 0u;
+        mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
+    }
     active_holder = (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING || mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) ? MINI_OS_TRUE : MINI_OS_FALSE;
     if ((mini_os_obj_user_count(&mbox->obj) > 1u || active_holder != MINI_OS_FALSE) && mini_os_obj_is_kill_enabled(&mbox->obj) == MINI_OS_FALSE)
     {
@@ -374,6 +418,8 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
                 err = MINI_OS_ERR_DEAD;
             break;
         }
+
+        mini_os_mbox_reclaim_dead_holder_locked(mbox);
 
         if (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT)
         {
@@ -639,6 +685,8 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
                 err = MINI_OS_ERR_DEAD;
             break;
         }
+
+        mini_os_mbox_reclaim_dead_holder_locked(mbox);
 
         if (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT)
         {

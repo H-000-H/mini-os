@@ -116,11 +116,11 @@ mini_os_err_t mini_os_mpu_init(void)
     for (i = 0u; i < 8u; i++)
         mini_os_mpu_write_hw_slot(i, 0u, 0u);
 
-    /* Region 0: Flash code + rodata [0x00000000, +512MB) -> Unprivileged RO + Executable */
+    /* Region 0: Flash code + rodata -> Unprivileged RO + Executable */
     {
-        mini_os_uint32_t size_bits = (mini_os_uint32_t)MINI_OS_CTZ(0x20000000u) - 1u;
+        mini_os_uint32_t size_bits = (mini_os_uint32_t)MINI_OS_CTZ((mini_os_uint32_t)MINI_OS_MPU_FLASH_SIZE) - 1u;
 
-        mini_os_mpu_write_hw_slot(0u, 0x00000000u, MINI_OS_MPU_RASR_ENABLE | (size_bits << 1u) | MINI_OS_MPU_RASR_AP_UNPRIV_RO | MINI_OS_MPU_RASR_ATTR_FLASH);
+        mini_os_mpu_write_hw_slot(0u, (mini_os_uint32_t)MINI_OS_MPU_FLASH_BASE & ~0x1Fu, MINI_OS_MPU_RASR_ENABLE | (size_bits << 1u) | MINI_OS_MPU_RASR_AP_UNPRIV_RO | MINI_OS_MPU_RASR_ATTR_FLASH);
     }
     if (s_shared_region.in_use != MINI_OS_FALSE)
         mini_os_mpu_write_hw_slot(1u, s_shared_region.rbar, s_shared_region.rasr);
@@ -364,9 +364,25 @@ mini_os_uint32_t mini_os_mpu_memmanage_c(mini_os_uint32_t* frame, mini_os_uint32
     return 1u;
 }
 
+/* Reject forged kernel handles placed in user-accessible memory or outside SRAM. */
+static mini_os_bool_t mini_os_mpu_obj_valid(const mini_os_thread_t* self, const void* obj_ptr, mini_os_size_t obj_size)
+{
+    mini_os_size_t start = (mini_os_size_t)obj_ptr;
+    mini_os_size_t end = start + obj_size;
+
+    if (obj_ptr == MINI_OS_NULL || obj_size == 0u || end < start)
+        return MINI_OS_FALSE;
+    /* Kernel objects must reside in SRAM (0x20000000..0x3FFFFFFF), never in Flash or PPB/MMIO. */
+    if (start < 0x20000000u || end > 0x40000000u)
+        return MINI_OS_FALSE;
+    if (self != MINI_OS_NULL && self->is_unprivileged != MINI_OS_FALSE && mini_os_mpu_ptr_accessible(self, obj_ptr, obj_size, MINI_OS_FALSE) != MINI_OS_FALSE)
+        return MINI_OS_FALSE;
+    return MINI_OS_TRUE;
+}
+
 /* Controlled SVC privilege gate placed in `.mini_os_syscalls`.
- * svc_handler verifies stacked PC falls inside [__mini_os_syscalls_start, __mini_os_syscalls_end)
- * before clearing CONTROL.nPRIV; this function validates user pointers and drops privilege on return. */
+ * svc_handler verifies stacked LR falls inside [__mini_os_syscalls_start, __mini_os_syscalls_end)
+ * before clearing CONTROL.nPRIV; this function validates handles/user pointers and drops privilege on return. */
 __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_syscall(mini_os_syscall_id_t id, mini_os_uint32_t a0, mini_os_uint32_t a1, mini_os_uint32_t a2, mini_os_uint32_t a3)
 {
     mini_os_uint32_t  was_unpriv = 0u;
@@ -394,23 +410,51 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_thread_exit((void*)(mini_os_size_t)a0);
         break;
     case MINI_OS_SYS_SEM_TAKE:
-        ret = mini_os_semaphore_take((mini_os_semaphore_t*)(mini_os_size_t)a0, (mini_os_tick_t)a1);
+    {
+        mini_os_semaphore_t* s = (mini_os_semaphore_t*)(mini_os_size_t)a0;
+
+        if (mini_os_mpu_obj_valid(self, s, sizeof(mini_os_semaphore_t)) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_semaphore_take(s, (mini_os_tick_t)a1);
         break;
+    }
     case MINI_OS_SYS_SEM_GIVE:
-        ret = mini_os_semaphore_give((mini_os_semaphore_t*)(mini_os_size_t)a0);
+    {
+        mini_os_semaphore_t* s = (mini_os_semaphore_t*)(mini_os_size_t)a0;
+
+        if (mini_os_mpu_obj_valid(self, s, sizeof(mini_os_semaphore_t)) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_semaphore_give(s);
         break;
+    }
     case MINI_OS_SYS_MUTEX_LOCK:
-        ret = mini_os_mutex_lock((mini_os_mutex_t*)(mini_os_size_t)a0, (mini_os_tick_t)a1);
+    {
+        mini_os_mutex_t* m = (mini_os_mutex_t*)(mini_os_size_t)a0;
+
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mutex_t)) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_mutex_lock(m, (mini_os_tick_t)a1);
         break;
+    }
     case MINI_OS_SYS_MUTEX_UNLOCK:
-        ret = mini_os_mutex_unlock((mini_os_mutex_t*)(mini_os_size_t)a0);
+    {
+        mini_os_mutex_t* m = (mini_os_mutex_t*)(mini_os_size_t)a0;
+
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mutex_t)) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_mutex_unlock(m);
         break;
+    }
     case MINI_OS_SYS_QUEUE_SEND:
     {
         mini_os_queue_t* q = (mini_os_queue_t*)(mini_os_size_t)a0;
         const void*      msg = (const void*)(mini_os_size_t)a1;
 
-        if (q == MINI_OS_NULL || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, q, sizeof(mini_os_queue_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_queue_send(q, msg, (mini_os_tick_t)a2);
@@ -421,7 +465,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_queue_t* q = (mini_os_queue_t*)(mini_os_size_t)a0;
         void*            msg = (void*)(mini_os_size_t)a1;
 
-        if (q == MINI_OS_NULL || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, q, sizeof(mini_os_queue_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_queue_receive(q, msg, (mini_os_tick_t)a2);
@@ -429,16 +473,24 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     }
 #if MINI_OS_EVENT
     case MINI_OS_SYS_EVENT_SET:
-        ret = mini_os_event_set((mini_os_event_t*)(mini_os_size_t)a0, a1);
-        break;
-    case MINI_OS_SYS_EVENT_WAIT:
     {
-        mini_os_uint32_t* out = (mini_os_uint32_t*)(mini_os_size_t)a3;
+        mini_os_event_t* e = (mini_os_event_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_ptr_accessible(self, out, sizeof(mini_os_uint32_t), MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, e, sizeof(mini_os_event_t)) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
-            ret = mini_os_event_wait((mini_os_event_t*)(mini_os_size_t)a0, a1, (mini_os_tick_t)a2, out);
+            ret = mini_os_event_set(e, a1);
+        break;
+    }
+    case MINI_OS_SYS_EVENT_WAIT:
+    {
+        mini_os_event_t*  e = (mini_os_event_t*)(mini_os_size_t)a0;
+        mini_os_uint32_t* out = (mini_os_uint32_t*)(mini_os_size_t)a3;
+
+        if (mini_os_mpu_obj_valid(self, e, sizeof(mini_os_event_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, sizeof(mini_os_uint32_t), MINI_OS_TRUE) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_event_wait(e, a1, (mini_os_tick_t)a2, out);
         break;
     }
 #endif
@@ -447,7 +499,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_topic_t* t = (mini_os_topic_t*)(mini_os_size_t)a0;
         const void*      data = (const void*)(mini_os_size_t)a1;
 
-        if (t == MINI_OS_NULL || mini_os_mpu_ptr_accessible(self, data, t->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, data, t->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_topic_publish(t, data);
@@ -458,7 +510,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_topic_t* t = (mini_os_topic_t*)(mini_os_size_t)a0;
         void*            out = (void*)(mini_os_size_t)a1;
 
-        if (t == MINI_OS_NULL || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_topic_read(t, out, (mini_os_tick_t)a2);
@@ -469,7 +521,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_topic_t* t = (mini_os_topic_t*)(mini_os_size_t)a0;
         void*            out = (void*)(mini_os_size_t)a1;
 
-        if (t == MINI_OS_NULL || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_topic_peek(t, out);
@@ -477,33 +529,49 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     }
     case MINI_OS_SYS_MBOX_ACQUIRE_SEND:
     {
-        void** out_buf = (void**)(mini_os_size_t)a1;
+        mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
+        void**          out_buf = (void**)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_ptr_accessible(self, out_buf, sizeof(void*), MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out_buf, sizeof(void*), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
-            ret = mini_os_mbox_acquire_send((mini_os_mbox_t*)(mini_os_size_t)a0, out_buf, (mini_os_tick_t)a2);
+            ret = mini_os_mbox_acquire_send(m, out_buf, (mini_os_tick_t)a2);
         break;
     }
     case MINI_OS_SYS_MBOX_POST:
-        ret = mini_os_mbox_post((mini_os_mbox_t*)(mini_os_size_t)a0, (mini_os_size_t)a1, (mini_os_thread_t*)(mini_os_size_t)a2);
+    {
+        mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
+
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_mbox_post(m, (mini_os_size_t)a1, (mini_os_thread_t*)(mini_os_size_t)a2);
         break;
+    }
     case MINI_OS_SYS_MBOX_CLAIM:
     {
+        mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
         const void**    out_buf = (const void**)(mini_os_size_t)a1;
         mini_os_size_t* out_len = (mini_os_size_t*)(mini_os_size_t)a2;
 
-        if (mini_os_mpu_ptr_accessible(self, out_buf, sizeof(const void*), MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out_buf, sizeof(const void*), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else if (out_len != MINI_OS_NULL && mini_os_mpu_ptr_accessible(self, out_len, sizeof(mini_os_size_t), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
-            ret = mini_os_mbox_claim((mini_os_mbox_t*)(mini_os_size_t)a0, out_buf, out_len, (mini_os_tick_t)a3);
+            ret = mini_os_mbox_claim(m, out_buf, out_len, (mini_os_tick_t)a3);
         break;
     }
     case MINI_OS_SYS_MBOX_RELEASE:
-        ret = mini_os_mbox_release((mini_os_mbox_t*)(mini_os_size_t)a0);
+    {
+        mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
+
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else
+            ret = mini_os_mbox_release(m);
         break;
+    }
     default:
         ret = MINI_OS_ERR_NOTSUPP;
         break;

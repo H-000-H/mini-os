@@ -47,6 +47,9 @@ static void unpriv_compliant_worker(void* arg)
     mini_os_uint32_t ctrl = 0u;
     mini_os_uint32_t rx = 0u;
     mini_os_err_t    deputy_err;
+    mini_os_err_t    forge_err;
+    mini_os_err_t    mmio_err;
+    mini_os_queue_t  forged_q;
 
     (void)arg;
     ctrl = mini_os_control_get();
@@ -55,10 +58,18 @@ static void unpriv_compliant_worker(void* arg)
     /* Confused-deputy probe: pass &s_kernel_secret (outside user MPU) to normal API -> must return ERR_PERM */
     deputy_err = mini_os_topic_read(s_diag.topic, (void*)&s_kernel_secret, 0u);
 
+    /* Forged object handle probe: queue struct on user stack or MMIO address -> must return ERR_PERM */
+    memset(&forged_q, 0, sizeof(forged_q));
+    forged_q.msg_size = 4u;
+    forged_q.max_depth = 1u;
+    forged_q.msg_base = (void*)&s_kernel_secret;
+    forge_err = mini_os_queue_receive(&forged_q, &rx, 0u);
+    mmio_err = mini_os_semaphore_give((mini_os_semaphore_t*)(uintptr_t)0xE000ED00u);
+
     /* Legitimate topic read into user's own stack variable using standard API */
     (void)mini_os_topic_read(s_diag.topic, &rx, 50u);
     s_diag.rx_val = rx;
-    s_diag.err = deputy_err;
+    s_diag.err = (deputy_err == MINI_OS_ERR_PERM && forge_err == MINI_OS_ERR_PERM && mmio_err == MINI_OS_ERR_PERM) ? MINI_OS_ERR_PERM : MINI_OS_ERR_STATE;
     (void)mini_os_semaphore_give(s_diag.done_sem);
 }
 
@@ -203,9 +214,9 @@ void t09_mpu_isolation(void)
     (void)mini_os_permission_add(&s_mpu_mbox->obj, t_rogue, MINI_OS_PERM_READ);
     (void)mini_os_semaphore_take(s_mpu_done, 100u);
     CHECK("hardware MPU blocks const-cast write on claimed mbox buffer (data stays 0x55)", s_fault_count == 1u && s_last_mmfar == (uint32_t)(uintptr_t)s_mpu_mbox->buf_base && ((const uint8_t*)s_mpu_mbox->buf_base)[0] == 0x55u);
-    /* Reset mbox back to FREE since faulted holder was terminated */
-    (void)mini_os_mbox_enable_kill(s_mpu_mbox);
-    (void)mini_os_mbox_delete(s_mpu_mbox);
+    /* Dead-holder recovery: s_mpu_mbox automatically reclaims back to FREE without enable_kill */
+    CHECK("dead-holder mbox auto-recovers to FREE and deletes cleanly",
+          mini_os_mbox_acquire_send(s_mpu_mbox, (void**)&tx_ptr, 0u) == MINI_OS_OK && mini_os_mbox_release(s_mpu_mbox) == MINI_OS_OK && mini_os_mbox_delete(s_mpu_mbox) == MINI_OS_OK);
 
     /* 6. Rogue mbox sender dereferencing stale pointer after post() -> hardware MemManage kills immediately */
     s_mpu_mbox = mini_os_mbox_create("mpu_m2", 64u, MINI_OS_VERIFY_NONE);

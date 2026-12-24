@@ -498,6 +498,22 @@
 #define MINI_OS_MPU_REGION_SLOTS 5u /**< Dynamic per-thread MPU slots (hardware regions 3..7) */
 #endif
 
+#ifdef CONFIG_MINI_OS_MPU_FLASH_BASE
+#define MINI_OS_MPU_FLASH_BASE CONFIG_MINI_OS_MPU_FLASH_BASE
+#elif defined(MINI_OS_MPU_FLASH_BASE)
+/* external override */
+#else
+#define MINI_OS_MPU_FLASH_BASE 0x00000000u /**< Region 0 base (power-of-2 aligned) */
+#endif
+
+#ifdef CONFIG_MINI_OS_MPU_FLASH_SIZE
+#define MINI_OS_MPU_FLASH_SIZE CONFIG_MINI_OS_MPU_FLASH_SIZE
+#elif defined(MINI_OS_MPU_FLASH_SIZE)
+/* external override */
+#else
+#define MINI_OS_MPU_FLASH_SIZE 0x20000000u /**< Region 0 size (power-of-2; default covers 0x00000000..512MB) */
+#endif
+
 #define MINI_OS_SVC_RAISE_PRIVILEGE 0xFEu /**< Reserved SVC immediate for .mini_os_syscalls gate */
 
 #endif /* MINI_CONFIG_H */
