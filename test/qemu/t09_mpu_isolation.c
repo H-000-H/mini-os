@@ -52,14 +52,14 @@ static void unpriv_compliant_worker(void* arg)
     ctrl = mini_os_control_get();
     s_diag.ctrl = ctrl;
 
-    /* Confused-deputy probe: pass &s_kernel_secret (outside user MPU) to syscall -> must return ERR_PERM */
-    deputy_err = mini_os_syscall(MINI_OS_SYS_TOPIC_READ, (mini_os_uint32_t)(uintptr_t)s_diag.topic, (mini_os_uint32_t)(uintptr_t)&s_kernel_secret, 0u, 0u);
+    /* Confused-deputy probe: pass &s_kernel_secret (outside user MPU) to normal API -> must return ERR_PERM */
+    deputy_err = mini_os_topic_read(s_diag.topic, (void*)&s_kernel_secret, 0u);
 
-    /* Legitimate topic read into user's own stack variable */
-    (void)mini_os_syscall(MINI_OS_SYS_TOPIC_READ, (mini_os_uint32_t)(uintptr_t)s_diag.topic, (mini_os_uint32_t)(uintptr_t)&rx, 50u, 0u);
+    /* Legitimate topic read into user's own stack variable using standard API */
+    (void)mini_os_topic_read(s_diag.topic, &rx, 50u);
     s_diag.rx_val = rx;
     s_diag.err = deputy_err;
-    (void)mini_os_syscall(MINI_OS_SYS_SEM_GIVE, (mini_os_uint32_t)(uintptr_t)s_diag.done_sem, 0u, 0u, 0u);
+    (void)mini_os_semaphore_give(s_diag.done_sem);
 }
 
 static void unpriv_mbox_reader_worker(void* arg)
@@ -69,17 +69,17 @@ static void unpriv_mbox_reader_worker(void* arg)
     mini_os_err_t  err;
 
     (void)arg;
-    err = mini_os_syscall(MINI_OS_SYS_MBOX_CLAIM, (mini_os_uint32_t)(uintptr_t)s_diag.mbox, (mini_os_uint32_t)(uintptr_t)&ro_ptr, (mini_os_uint32_t)(uintptr_t)&len, 50u);
+    err = mini_os_mbox_claim(s_diag.mbox, (const void**)&ro_ptr, &len, 50u);
     if (err == MINI_OS_OK && ro_ptr != NULL && len == 16u)
     {
         s_diag.mbox_byte = ro_ptr[0];
-        s_diag.err = mini_os_syscall(MINI_OS_SYS_MBOX_RELEASE, (mini_os_uint32_t)(uintptr_t)s_diag.mbox, 0u, 0u, 0u);
+        s_diag.err = mini_os_mbox_release(s_diag.mbox);
     }
     else
     {
         s_diag.err = err;
     }
-    (void)mini_os_syscall(MINI_OS_SYS_SEM_GIVE, (mini_os_uint32_t)(uintptr_t)s_diag.done_sem, 0u, 0u, 0u);
+    (void)mini_os_semaphore_give(s_diag.done_sem);
 }
 
 /* 2. Rogue unprivileged worker: tries to spoof SVC #0xFE and write kernel memory directly */
@@ -101,7 +101,7 @@ static void unpriv_rogue_mbox_ro_writer(void* arg)
     mini_os_size_t len = 0u;
 
     (void)arg;
-    if (mini_os_syscall(MINI_OS_SYS_MBOX_CLAIM, (mini_os_uint32_t)(uintptr_t)s_diag.mbox, (mini_os_uint32_t)(uintptr_t)&ro_ptr, (mini_os_uint32_t)(uintptr_t)&len, 50u) == MINI_OS_OK)
+    if (mini_os_mbox_claim(s_diag.mbox, (const void**)&ro_ptr, &len, 50u) == MINI_OS_OK)
     {
         /* Hardware MPU Region is RO: cast write MUST fault on the bus before corrupting byte 0! */
         *(volatile uint8_t*)(uintptr_t)ro_ptr = 0x99u;
@@ -114,10 +114,10 @@ static void unpriv_rogue_mbox_stale_sender(void* arg)
     uint8_t* tx_ptr = NULL;
 
     (void)arg;
-    if (mini_os_syscall(MINI_OS_SYS_MBOX_ACQUIRE_SEND, (mini_os_uint32_t)(uintptr_t)s_diag.mbox, (mini_os_uint32_t)(uintptr_t)&tx_ptr, 50u, 0u) == MINI_OS_OK)
+    if (mini_os_mbox_acquire_send(s_diag.mbox, (void**)&tx_ptr, 50u) == MINI_OS_OK)
     {
         tx_ptr[0] = 0x7Au;
-        if (mini_os_syscall(MINI_OS_SYS_MBOX_POST, (mini_os_uint32_t)(uintptr_t)s_diag.mbox, 8u, 0u, 0u) == MINI_OS_OK)
+        if (mini_os_mbox_post(s_diag.mbox, 8u, NULL) == MINI_OS_OK)
         {
             /* post() closed the hardware MPU window: dereferencing tx_ptr now MUST fault! */
             *(volatile uint8_t*)tx_ptr = 0xBBu;

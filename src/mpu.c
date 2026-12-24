@@ -384,6 +384,9 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     case MINI_OS_SYS_THREAD_DELAY_MS:
         ret = mini_os_thread_delay_ms(a0);
         break;
+    case MINI_OS_SYS_THREAD_DELAY_TICK:
+        ret = mini_os_thread_delay_tick(a0);
+        break;
     case MINI_OS_SYS_THREAD_YIELD:
         ret = mini_os_thread_yield();
         break;

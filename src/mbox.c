@@ -317,6 +317,10 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
 
     if (mbox == MINI_OS_NULL || out_buf == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_MBOX_ACQUIRE_SEND, (mini_os_uint32_t)(mini_os_size_t)mbox, (mini_os_uint32_t)(mini_os_size_t)out_buf, (mini_os_uint32_t)timeout_tick, 0u);
+#endif
     *out_buf = MINI_OS_NULL;
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
@@ -473,7 +477,13 @@ mini_os_err_t mini_os_mbox_post(mini_os_mbox_t* mbox, mini_os_size_t payload_len
     mini_os_err_t     err;
     mini_os_irq_t     irq;
 
-    if (mbox == MINI_OS_NULL || payload_len > mbox->buf_size)
+    if (mbox == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_MBOX_POST, (mini_os_uint32_t)(mini_os_size_t)mbox, (mini_os_uint32_t)payload_len, (mini_os_uint32_t)(mini_os_size_t)target_thread, 0u);
+#endif
+    if (payload_len > mbox->buf_size)
         return MINI_OS_ERR_INVAL;
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
@@ -571,6 +581,10 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
 
     if (mbox == MINI_OS_NULL || out_buf == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_MBOX_CLAIM, (mini_os_uint32_t)(mini_os_size_t)mbox, (mini_os_uint32_t)(mini_os_size_t)out_buf, (mini_os_uint32_t)(mini_os_size_t)out_len, (mini_os_uint32_t)timeout_tick);
+#endif
     *out_buf = MINI_OS_NULL;
     if (out_len != MINI_OS_NULL)
         *out_len = 0u;
@@ -734,6 +748,10 @@ mini_os_err_t mini_os_mbox_release(mini_os_mbox_t* mbox)
 
     if (mbox == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_MBOX_RELEASE, (mini_os_uint32_t)(mini_os_size_t)mbox, 0u, 0u, 0u);
+#endif
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
 

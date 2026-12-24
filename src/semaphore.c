@@ -11,6 +11,9 @@
 #include <memory.h>
 #include <mini_config.h>
 #include <obj.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#endif
 #if MINI_OS_PERMISSION
 #include <permission.h>
 #endif
@@ -280,6 +283,10 @@ mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tic
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_SEM_TAKE, (mini_os_uint32_t)(mini_os_size_t)semaphore, (mini_os_uint32_t)timeout_tick, 0u, 0u);
+#endif
 #if MINI_OS_PERMISSION
     err = mini_os_permission_check_current(&semaphore->obj, MINI_OS_PERM_READ);
     if (err != MINI_OS_OK)
@@ -329,6 +336,10 @@ mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_SEM_GIVE, (mini_os_uint32_t)(mini_os_size_t)semaphore, 0u, 0u, 0u);
+#endif
 #if MINI_OS_PERMISSION
     {
         mini_os_err_t perm_err = mini_os_permission_check_current(&semaphore->obj, MINI_OS_PERM_WRITE);

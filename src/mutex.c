@@ -11,6 +11,9 @@
 #include <memory.h>
 #include <mini_config.h>
 #include <obj.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#endif
 #if MINI_OS_PERMISSION
 #include <permission.h>
 #include <port.h>
@@ -258,6 +261,10 @@ mini_os_err_t mini_os_mutex_lock(mini_os_mutex_t* mutex, mini_os_tick_t timeout_
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_MUTEX_LOCK, (mini_os_uint32_t)(mini_os_size_t)mutex, (mini_os_uint32_t)timeout_tick, 0u, 0u);
+#endif
 #if MINI_OS_PERMISSION
     /* Reject unauthorized callers upfront before priority/deadline inheritance can run. */
     ret = mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW);
@@ -357,6 +364,10 @@ mini_os_err_t mini_os_mutex_unlock(mini_os_mutex_t* mutex)
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_MUTEX_UNLOCK, (mini_os_uint32_t)(mini_os_size_t)mutex, 0u, 0u, 0u);
+#endif
 #if MINI_OS_PERMISSION
     if (mutex->obj.permission != MINI_OS_NULL && mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;

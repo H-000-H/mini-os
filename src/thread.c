@@ -352,6 +352,15 @@ static void mini_os_thread_defunct_execute(void)
 
 MINI_OS_NO_RETURN void mini_os_thread_exit(void* retval)
 {
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+    {
+        (void)mini_os_syscall(MINI_OS_SYS_THREAD_EXIT, (mini_os_uint32_t)(mini_os_size_t)retval, 0u, 0u, 0u);
+        for (;;)
+        {
+        }
+    }
+#endif
     mini_os_thread_t* thread = mini_os_current_thread;
     void (*cleanup)(void*);
     mini_os_irq_t irq;
@@ -941,12 +950,23 @@ mini_os_err_t mini_os_thread_join(mini_os_thread_t* thread, void** thread_return
 }
 #endif /* MINI_OS_THREAD_DETACH */
 
-mini_os_err_t mini_os_thread_yield(void) { return mini_os_schedule_yield(); }
+mini_os_err_t mini_os_thread_yield(void)
+{
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_THREAD_YIELD, 0u, 0u, 0u, 0u);
+#endif
+    return mini_os_schedule_yield();
+}
 
 mini_os_err_t mini_os_thread_delay_tick(mini_os_uint32_t ticks)
 {
     if (ticks == 0)
         return MINI_OS_OK;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_THREAD_DELAY_TICK, ticks, 0u, 0u, 0u);
+#endif
     mini_os_schedule_delay(ticks);
     return MINI_OS_OK;
 }
@@ -955,6 +975,10 @@ mini_os_err_t mini_os_thread_delay_ms(mini_os_uint32_t ms)
 {
     if (ms == 0)
         return MINI_OS_OK;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_THREAD_DELAY_MS, ms, 0u, 0u, 0u);
+#endif
     mini_os_schedule_delay(MINI_OS_MS_TO_TICK(ms));
     return MINI_OS_OK;
 }

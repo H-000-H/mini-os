@@ -50,23 +50,24 @@ typedef void (*mini_os_mpu_fault_hook_t)(struct mini_os_thread* thread, mini_os_
 typedef enum mini_os_syscall_id
 {
     MINI_OS_SYS_THREAD_DELAY_MS = 1,
-    MINI_OS_SYS_THREAD_YIELD = 2,
-    MINI_OS_SYS_THREAD_EXIT = 3,
-    MINI_OS_SYS_SEM_TAKE = 4,
-    MINI_OS_SYS_SEM_GIVE = 5,
-    MINI_OS_SYS_MUTEX_LOCK = 6,
-    MINI_OS_SYS_MUTEX_UNLOCK = 7,
-    MINI_OS_SYS_QUEUE_SEND = 8,
-    MINI_OS_SYS_QUEUE_RECEIVE = 9,
-    MINI_OS_SYS_EVENT_SET = 10,
-    MINI_OS_SYS_EVENT_WAIT = 11,
-    MINI_OS_SYS_TOPIC_PUBLISH = 12,
-    MINI_OS_SYS_TOPIC_READ = 13,
-    MINI_OS_SYS_TOPIC_PEEK = 14,
-    MINI_OS_SYS_MBOX_ACQUIRE_SEND = 15,
-    MINI_OS_SYS_MBOX_POST = 16,
-    MINI_OS_SYS_MBOX_CLAIM = 17,
-    MINI_OS_SYS_MBOX_RELEASE = 18,
+    MINI_OS_SYS_THREAD_DELAY_TICK = 2,
+    MINI_OS_SYS_THREAD_YIELD = 3,
+    MINI_OS_SYS_THREAD_EXIT = 4,
+    MINI_OS_SYS_SEM_TAKE = 5,
+    MINI_OS_SYS_SEM_GIVE = 6,
+    MINI_OS_SYS_MUTEX_LOCK = 7,
+    MINI_OS_SYS_MUTEX_UNLOCK = 8,
+    MINI_OS_SYS_QUEUE_SEND = 9,
+    MINI_OS_SYS_QUEUE_RECEIVE = 10,
+    MINI_OS_SYS_EVENT_SET = 11,
+    MINI_OS_SYS_EVENT_WAIT = 12,
+    MINI_OS_SYS_TOPIC_PUBLISH = 13,
+    MINI_OS_SYS_TOPIC_READ = 14,
+    MINI_OS_SYS_TOPIC_PEEK = 15,
+    MINI_OS_SYS_MBOX_ACQUIRE_SEND = 16,
+    MINI_OS_SYS_MBOX_POST = 17,
+    MINI_OS_SYS_MBOX_CLAIM = 18,
+    MINI_OS_SYS_MBOX_RELEASE = 19,
 } mini_os_syscall_id_t;
 
 /** @brief Initialize ARMv7-M MPU (Region 0 Flash RX, PRIVDEFENA, MEMFAULTENA). */
@@ -107,6 +108,15 @@ void mini_os_mpu_window_close_current(const void* base, mini_os_size_t size);
 
 /** @brief Controlled syscall gate residing in `.mini_os_syscalls`. */
 mini_os_err_t mini_os_syscall(mini_os_syscall_id_t id, mini_os_uint32_t a0, mini_os_uint32_t a1, mini_os_uint32_t a2, mini_os_uint32_t a3);
+
+/** @brief True when running in unprivileged Thread mode (`nPRIV == 1` and not inside an ISR). */
+MINI_OS_STATIC_INLINE mini_os_bool_t mini_os_mpu_is_unprivileged_thread(void)
+{
+    extern mini_os_bool_t   mini_os_port_in_isr(void);
+    extern mini_os_uint32_t mini_os_control_get(void);
+
+    return (mini_os_port_in_isr() == MINI_OS_FALSE && (mini_os_control_get() & 1u) != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+}
 
 /** @brief C handler invoked by `memmanage_handler` in `port.S`; returns 1 if isolated, 0 to escalate. */
 mini_os_uint32_t mini_os_mpu_memmanage_c(mini_os_uint32_t* frame, mini_os_uint32_t exc_return);

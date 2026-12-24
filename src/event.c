@@ -8,6 +8,9 @@
 #include <event.h>
 #include <list.h>
 #include <obj.h>
+#if MINI_OS_MPU
+#include <mpu.h>
+#endif
 #if MINI_OS_PERMISSION
 #include <permission.h>
 #endif
@@ -199,6 +202,10 @@ mini_os_err_t mini_os_event_set(mini_os_event_t* event, mini_os_uint32_t bits)
 
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_EVENT_SET, (mini_os_uint32_t)(mini_os_size_t)event, bits, 0u, 0u);
+#endif
 #if MINI_OS_PERMISSION
     err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_WRITE);
     if (err != MINI_OS_OK)
@@ -316,6 +323,10 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
 
     if (event == MINI_OS_NULL || out_bits == MINI_OS_NULL || mask == 0u)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_EVENT_WAIT, (mini_os_uint32_t)(mini_os_size_t)event, mask, (mini_os_uint32_t)timeout_tick, (mini_os_uint32_t)(mini_os_size_t)out_bits);
+#endif
 #if MINI_OS_PERMISSION
     err = mini_os_permission_check_current(&event->obj, MINI_OS_PERM_READ);
     if (err != MINI_OS_OK)

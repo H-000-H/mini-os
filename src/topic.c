@@ -253,6 +253,10 @@ mini_os_err_t mini_os_topic_publish(mini_os_topic_t* topic, const void* data)
 
     if (topic == MINI_OS_NULL || data == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_TOPIC_PUBLISH, (mini_os_uint32_t)(mini_os_size_t)topic, (mini_os_uint32_t)(mini_os_size_t)data, 0u, 0u);
+#endif
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
 
@@ -353,6 +357,10 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
 
     if (topic == MINI_OS_NULL || out_data == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (external_cursor == MINI_OS_NULL && mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_TOPIC_READ, (mini_os_uint32_t)(mini_os_size_t)topic, (mini_os_uint32_t)(mini_os_size_t)out_data, (mini_os_uint32_t)timeout_tick, 0u);
+#endif
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
 
@@ -514,6 +522,10 @@ mini_os_err_t mini_os_topic_peek(mini_os_topic_t* topic, void* out_data)
 
     if (topic == MINI_OS_NULL || out_data == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
+#if MINI_OS_MPU
+    if (mini_os_mpu_is_unprivileged_thread() != MINI_OS_FALSE)
+        return mini_os_syscall(MINI_OS_SYS_TOPIC_PEEK, (mini_os_uint32_t)(mini_os_size_t)topic, (mini_os_uint32_t)(mini_os_size_t)out_data, 0u, 0u);
+#endif
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
 
