@@ -761,14 +761,28 @@ mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ti
         {
             mini_os_list_t* pos;
 
-            for (pos = head->next->next; pos != head; pos = pos->next)
+            if ((mini_os_uint32_t)(expire - s_wheel_min_expire[slot]) <= (mini_os_uint32_t)(tail->expire_tick - expire))
             {
-                mini_os_thread_t* cur = mini_os_container_of(pos, mini_os_thread_t, list_node);
+                for (pos = head->next->next; pos != head; pos = pos->next)
+                {
+                    mini_os_thread_t* cur = mini_os_container_of(pos, mini_os_thread_t, list_node);
 
-                if ((mini_os_int32_t)(expire - cur->expire_tick) < 0)
-                    break;
+                    if ((mini_os_int32_t)(expire - cur->expire_tick) < 0)
+                        break;
+                }
+                (void)mini_os_list_add(pos, pos->prev, &thread->list_node);
             }
-            (void)mini_os_list_add(pos, pos->prev, &thread->list_node);
+            else
+            {
+                for (pos = head->prev->prev; pos != head; pos = pos->prev)
+                {
+                    mini_os_thread_t* cur = mini_os_container_of(pos, mini_os_thread_t, list_node);
+
+                    if ((mini_os_int32_t)(expire - cur->expire_tick) >= 0)
+                        break;
+                }
+                (void)mini_os_list_add(pos->next, pos, &thread->list_node);
+            }
         }
     }
 
