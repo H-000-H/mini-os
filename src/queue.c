@@ -6,6 +6,7 @@
  */
 #include <queue.h>
 
+#include "critical_internal.h"
 #include "minierr.h"
 #include <memory.h>
 #include <obj.h>
@@ -141,12 +142,12 @@ static mini_os_err_t mini_os_queue_delete_common(mini_os_queue_t* queue, mini_os
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&queue->obj);
     if (mini_os_obj_user_count(&queue->obj) > 1u)
     {
         if (mini_os_obj_is_kill_enabled(&queue->obj) == MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             return MINI_OS_ERR_REJECT;
         }
         killed = mini_os_queue_kill_waiters(queue, is_static);
@@ -159,7 +160,7 @@ static mini_os_err_t mini_os_queue_delete_common(mini_os_queue_t* queue, mini_os
         (void)mini_os_free(msg_base);
     }
     (void)mini_os_obj_request_destroy(&queue->obj, queue, sizeof(mini_os_queue_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&queue->obj, irq);
 
     if (killed != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -217,11 +218,11 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
 
     for (;;)
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_wait_lock_enter(&queue->obj);
 
         if (mini_os_obj_is_destroyed(&queue->obj) != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             err = MINI_OS_ERR_DEAD;
             break;
         }
@@ -233,7 +234,7 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
                 queue->write_idx = 0;
             queue->depth++;
             woken = mini_os_queue_wake_one(&queue->receive_list);
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             if (woken)
                 (void)mini_os_schedule_preempt();
             err = MINI_OS_OK;
@@ -242,13 +243,13 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
 
         if (timeout_tick == 0)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             err = MINI_OS_ERR_AGAIN;
             break;
         }
         if (mini_os_thread_get_current() == MINI_OS_NULL)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             err = MINI_OS_ERR_INVAL;
             break;
         }
@@ -264,7 +265,7 @@ mini_os_err_t mini_os_queue_send(mini_os_queue_t* queue, const void* msg, mini_o
 
                 if (remain == 0u)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&queue->obj, irq);
                     err = MINI_OS_ERR_TIMEOUT;
                     break;
                 }
@@ -318,11 +319,11 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
 
     for (;;)
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_wait_lock_enter(&queue->obj);
 
         if (mini_os_obj_is_destroyed(&queue->obj) != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             err = MINI_OS_ERR_DEAD;
             break;
         }
@@ -334,7 +335,7 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
                 queue->read_idx = 0;
             queue->depth--;
             woken = mini_os_queue_wake_one(&queue->send_list);
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             if (woken)
                 (void)mini_os_schedule_preempt();
             err = MINI_OS_OK;
@@ -343,13 +344,13 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
 
         if (timeout_tick == 0)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             err = MINI_OS_ERR_AGAIN;
             break;
         }
         if (mini_os_thread_get_current() == MINI_OS_NULL)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&queue->obj, irq);
             err = MINI_OS_ERR_INVAL;
             break;
         }
@@ -365,7 +366,7 @@ mini_os_err_t mini_os_queue_receive(mini_os_queue_t* queue, void* msg, mini_os_t
 
                 if (remain == 0u)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&queue->obj, irq);
                     err = MINI_OS_ERR_TIMEOUT;
                     break;
                 }
@@ -403,10 +404,10 @@ mini_os_err_t mini_os_queue_send_isr(mini_os_queue_t* queue, const void* msg)
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&queue->obj);
     if (queue->depth >= queue->max_depth)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&queue->obj, irq);
         return MINI_OS_ERR_AGAIN;
     }
     MINI_OS_MEMCPY(mini_os_queue_slot_at(queue, queue->write_idx), msg, queue->msg_size);
@@ -415,7 +416,7 @@ mini_os_err_t mini_os_queue_send_isr(mini_os_queue_t* queue, const void* msg)
         queue->write_idx = 0;
     queue->depth++;
     (void)mini_os_queue_wake_one(&queue->receive_list);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&queue->obj, irq);
     return MINI_OS_OK;
 }
 
@@ -434,10 +435,10 @@ mini_os_err_t mini_os_queue_receive_isr(mini_os_queue_t* queue, void* msg)
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&queue->obj);
     if (queue->depth == 0)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&queue->obj, irq);
         return MINI_OS_ERR_AGAIN;
     }
     MINI_OS_MEMCPY(msg, mini_os_queue_slot_at(queue, queue->read_idx), queue->msg_size);
@@ -446,7 +447,7 @@ mini_os_err_t mini_os_queue_receive_isr(mini_os_queue_t* queue, void* msg)
         queue->read_idx = 0;
     queue->depth--;
     (void)mini_os_queue_wake_one(&queue->send_list);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&queue->obj, irq);
     return MINI_OS_OK;
 }
 

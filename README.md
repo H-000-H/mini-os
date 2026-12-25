@@ -43,9 +43,8 @@ Every option resolves in the same order:
 | Event object | `MINI_OS_EVENT` |
 | Find by name | `MINI_OS_FIND_BY_NAME` |
 | Detach / join | `MINI_OS_THREAD_DETACH` |
-| Spinlock | `MINI_OS_SPINLOCK` |
 | 64-bit tick | `MINI_OS_LONG_TIME` |
-| Time slicing | `MINI_OS_TIME_SLICE` |
+| Time slicing (auto-on under SMP) | `MINI_OS_TIME_SLICE` / `MINI_OS_DEFAULT_TIME_SLICE` |
 | FPU lazy save | `MINI_OS_USE_FPU` |
 | Stack overflow check | `MINI_OS_STACK_OVERFLOW_CHECK` |
 | Deadline scheduling | `MINI_OS_THREAD_EDF` / `MINI_OS_THREAD_DEADLINE` |

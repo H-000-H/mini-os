@@ -19,6 +19,16 @@
 #define MINI_OS_MEMORY_MAGIC_ALLOC 0xA5A5A5A5u
 #define MINI_OS_MEMORY_MAGIC_FREE 0x5A5A5A5Au
 
+#if MINI_OS_SMP
+#define MINI_OS_MEMORY_LOCK_INIT(pool) mini_os_lock_init(&(pool)->lock)
+#define MINI_OS_MEMORY_LOCK_ENTER(pool) mini_os_lock_enter((mini_os_smp_lock_t*)(mini_os_size_t)&(pool)->lock)
+#define MINI_OS_MEMORY_LOCK_EXIT(pool, irq) mini_os_lock_exit((mini_os_smp_lock_t*)(mini_os_size_t)&(pool)->lock, (irq))
+#else
+#define MINI_OS_MEMORY_LOCK_INIT(pool) ((void)(pool))
+#define MINI_OS_MEMORY_LOCK_ENTER(pool) ((void)(pool), mini_os_irq_save())
+#define MINI_OS_MEMORY_LOCK_EXIT(pool, irq) ((void)(pool), mini_os_irq_restore(irq))
+#endif
+
 /* Mark block free, credit free_size (header + payload), and push to freelist head. */
 static void mini_os_memory_freelist_push(struct mini_os_memory* pool, mini_os_buffer_freelist_config_t* blk)
 {
@@ -351,6 +361,7 @@ mini_os_err_t mini_os_memory_init(mini_os_memory_t* pool, const mini_os_memory_c
     pool->total_size = config->static_len;
     pool->free_size = 0;
     mini_os_list_init(&pool->free_list);
+    MINI_OS_MEMORY_LOCK_INIT(pool);
     pool->seg_count = 0;
     MINI_OS_ATOMIC_STORE(&pool->used_count, 0, MINI_OS_SEQ_CST);
     MINI_OS_ATOMIC_STORE(&pool->peak, 0, MINI_OS_SEQ_CST);
@@ -428,7 +439,7 @@ void* mini_os_memory_alloc(mini_os_memory_t* pool, mini_os_size_t size)
 
     if (pool == MINI_OS_NULL || size == 0)
         return MINI_OS_NULL;
-    lock_state = mini_os_irq_save();
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
 #ifdef CONFIG_OPEN_SLAB
     if (size <= MINI_OS_SLAB_MAX_BYTES)
         ptr = mini_os_memory_slab_alloc(pool, size);
@@ -442,7 +453,7 @@ void* mini_os_memory_alloc(mini_os_memory_t* pool, mini_os_size_t size)
     }
     if (ptr != MINI_OS_NULL)
         mini_os_memory_count_alloc(pool);
-    mini_os_irq_restore(lock_state);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return ptr;
 }
 
@@ -454,14 +465,14 @@ void* mini_os_memory_alloc_aligned(mini_os_memory_t* pool, mini_os_size_t align,
 
     if (pool == MINI_OS_NULL || size == 0u || align == 0u || (align & (align - 1u)) != 0u)
         return MINI_OS_NULL;
-    lock_state = mini_os_irq_save();
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
     blk = mini_os_memory_freelist_alloc_aligned(pool, align, size);
     if (blk != MINI_OS_NULL)
     {
         ptr = (mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE;
         mini_os_memory_count_alloc(pool);
     }
-    mini_os_irq_restore(lock_state);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return ptr;
 }
 
@@ -473,7 +484,7 @@ mini_os_err_t mini_os_memory_free(mini_os_memory_t* pool, void* ptr)
 
     if (pool == MINI_OS_NULL || ptr == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    lock_state = mini_os_irq_save();
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
 #ifdef CONFIG_OPEN_SLAB
     slab_ret = mini_os_memory_slab_free(pool, ptr);
     if (slab_ret > 0)
@@ -491,7 +502,7 @@ mini_os_err_t mini_os_memory_free(mini_os_memory_t* pool, void* ptr)
         if (used > 0)
             MINI_OS_ATOMIC_STORE(&pool->used_count, used - 1, MINI_OS_SEQ_CST);
     }
-    mini_os_irq_restore(lock_state);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return (freed == MINI_OS_TRUE) ? MINI_OS_OK : MINI_OS_ERR_INVAL;
 }
 
@@ -502,10 +513,10 @@ mini_os_err_t mini_os_memory_expand(mini_os_memory_t* pool, void* mem, mini_os_s
 
     if (pool == MINI_OS_NULL || mem == MINI_OS_NULL || len < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
         return MINI_OS_ERR_INVAL;
-    lock_state = mini_os_irq_save();
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
     if (mini_os_memory_seg_add(pool, (mini_os_uint8_t*)mem, len) != 0)
     {
-        mini_os_irq_restore(lock_state);
+        MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
         return MINI_OS_ERR_NOSPC;
     }
     seg = (mini_os_buffer_freelist_config_t*)mem;
@@ -513,7 +524,7 @@ mini_os_err_t mini_os_memory_expand(mini_os_memory_t* pool, void* mem, mini_os_s
     mini_os_list_init(&seg->node);
     mini_os_memory_freelist_merge(pool, seg);
     pool->total_size += len;
-    mini_os_irq_restore(lock_state);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return MINI_OS_OK;
 }
 
@@ -535,9 +546,9 @@ mini_os_size_t mini_os_memory_free_space(const mini_os_memory_t* pool)
 
     if (pool == MINI_OS_NULL || pool->pool_base == MINI_OS_NULL)
         return 0;
-    lock_state = mini_os_irq_save();
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
     total = pool->free_size;
-    mini_os_irq_restore(lock_state);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return total;
 }
 
@@ -572,7 +583,8 @@ static mini_os_bool_t   s_mini_os_heap_ready = MINI_OS_FALSE;
 
 static mini_os_uint8_t       s_mini_os_slab_static_mem[MINI_OS_SLAB_STATIC_SIZE] MINI_OS_ALIGN(8);
 static mini_os_single_list_t s_mini_os_slab_static_free[MINI_OS_SLAB_CLASS_COUNT];
-static mini_os_bool_t s_mini_os_slab_static_ready = MINI_OS_FALSE;
+static mini_os_bool_t        s_mini_os_slab_static_ready = MINI_OS_FALSE;
+static mini_os_smp_lock_t    s_mini_os_slab_static_lock = MINI_OS_SMP_LOCK_INIT;
 
 static void mini_os_slab_static_zone_setup(void)
 {
@@ -592,9 +604,9 @@ static void* mini_os_slab_static_alloc(mini_os_size_t size)
 
     if (cls >= (mini_os_uint32_t)MINI_OS_SLAB_CLASS_COUNT)
         return MINI_OS_NULL;
-    irq = mini_os_irq_save();
+    irq = mini_os_lock_enter(&s_mini_os_slab_static_lock);
     ptr = mini_os_slab_class_alloc(s_mini_os_slab_static_free, cls);
-    mini_os_irq_restore(irq);
+    mini_os_lock_exit(&s_mini_os_slab_static_lock, irq);
     return ptr;
 }
 
@@ -606,23 +618,23 @@ void* mini_os_memory_alloc_aligned(mini_os_memory_t* pool, mini_os_size_t align,
 
     if (pool == MINI_OS_NULL || size == 0u || align == 0u || (align & (align - 1u)) != 0u)
         return MINI_OS_NULL;
-    lock_state = mini_os_irq_save();
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
     blk = mini_os_memory_freelist_alloc_aligned(pool, align, size);
     if (blk != MINI_OS_NULL)
     {
         ptr = (mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE;
         mini_os_memory_count_alloc(pool);
     }
-    mini_os_irq_restore(lock_state);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return ptr;
 }
 
 static mini_os_int32_t mini_os_slab_static_free(void* ptr)
 {
-    mini_os_irq_t   irq = mini_os_irq_save();
+    mini_os_irq_t   irq = mini_os_lock_enter(&s_mini_os_slab_static_lock);
     mini_os_int32_t ret = mini_os_slab_zone_free(s_mini_os_slab_static_mem, MINI_OS_SLAB_STATIC_SIZE, s_mini_os_slab_static_free, ptr);
 
-    mini_os_irq_restore(irq);
+    mini_os_lock_exit(&s_mini_os_slab_static_lock, irq);
     return ret;
 }
 

@@ -239,7 +239,7 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_DEFAULT_IDLE_STACK_SIZE` | `int` / `256` | Idle thread stack size in bytes |
 | `MINI_OS_TIMER` | `bool` / `n` | Software timer module (`src/timer.c` and SysTick hook omitted when `n`) |
 | `MINI_OS_TIMER_THREAD_STACK_SIZE` | `int` / `512` | `SOFT` timer thread stack (≥ min stack, 8-byte aligned; depends on `MINI_OS_TIMER`) |
-| `MINI_OS_TIME_SLICE` | `bool` / `n` | Same-priority round-robin time slicing |
+| `MINI_OS_TIME_SLICE` (+ `_DEFAULT_TIME_SLICE`) | `bool` / `n` (`y` + `5` on SMP) | Same-priority round-robin time slicing (uniform default quantum when SMP is on) |
 | `MINI_OS_EVENT` | `bool` / `n` | 32-bit bitmap event objects (`src/event.c` omitted when `n`) |
 | `MINI_OS_THREAD_DETACH` | `bool` / `n` | Thread `detach`/`join` support (adds corpse fields to TCB) |
 | `MINI_OS_THREAD_EDF` | `bool` / `n` | Same-priority EDF ordering (§2.5 A) |
@@ -248,7 +248,6 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_LONG_TIME` | `bool` / `n` | 64-bit tick counter |
 | `MINI_OS_STACK_OVERFLOW_CHECK` | `bool` / `n` | MSP stack sentinel (requires `mini-os-heap.ld`) |
 | `MINI_OS_USE_FPU` | `bool` / `y` | Lazy FPU context save on CM4F/CM7 (keep enabled under hard-float ABI) |
-| `MINI_OS_SPINLOCK` (+ `_ATOMIC`/`_YIELD`/`_NUM`) | `bool` / `y` | Header-only spinlock (falls back to IRQ masking when off; `_ATOMIC` is SMP-only) |
 | `MINI_OS_PERMISSION` (+ `_DIGEST_SIZE`) | `bool` / `n` | Per-object thread whitelist (`permission`), single global payload verify hook, `topic` pub-sub IPC, and zero-copy `mbox` IPC |
 | `MINI_OS_MPU` (+ `_REGION_SLOTS`) | `bool` / `n` | ARMv7-M hardware MPU sandbox (`M3`/`M4`/`M7` only), `.mini_os_syscalls` `SVC` gate, and `MemManage` single-thread fault isolation |
 | `ARCH` | *(derived)* | Core ID (`0`=M0/M0+, `1`=M3, `2`=M4, `3`=M7) derived from `PLATFORM_ARM_*`; **do not set manually** |

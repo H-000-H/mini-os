@@ -76,6 +76,9 @@ struct mini_os_memory
     mini_os_uint32_t          seg_count;                        /**< Active segment count */
     mini_os_atomic_uint32_t   used_count;                       /**< Currently allocated blocks */
     mini_os_atomic_uint32_t   peak;                             /**< Peak allocated blocks */
+#if MINI_OS_SMP
+    mini_os_smp_lock_t        lock;                             /**< Per-pool leaf spinlock */
+#endif
 #ifdef CONFIG_OPEN_SLAB
     mini_os_uint8_t* slab_base;                                 /**< Slab zone carved once at init */
     mini_os_size_t        slab_size;                            /**< Slab zone bytes (pages * MINI_OS_SLAB_PAGE_SIZE) */

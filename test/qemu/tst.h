@@ -16,6 +16,7 @@
 #include "thread.h"
 #include "timer.h"
 #include "topic.h"
+#include "workqueue.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -57,5 +58,6 @@ void t06_event(void);
 void t07_timer_and_stress(void);
 void t08_permission_and_ipc(void);
 void t09_mpu_isolation(void);
+void t10_ipi_and_workqueue(void);
 
 #endif /* MINI_OS_TST_H */

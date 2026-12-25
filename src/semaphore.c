@@ -6,6 +6,7 @@
  */
 #include <semaphore.h>
 
+#include "critical_internal.h"
 #include "minierr.h"
 #include <list.h>
 #include <memory.h>
@@ -76,11 +77,11 @@ static mini_os_err_t mini_os_semaphore_init(mini_os_semaphore_t* semaphore, mini
 
 #if MINI_OS_FIND_BY_NAME
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_registry_lock_enter();
 
         mini_os_list_init(&semaphore->g_list_node);
         mini_os_list_tail(&semaphore->g_list_node, &g_semaphore_list);
-        mini_os_irq_restore(irq);
+        mini_os_registry_lock_exit(irq);
     }
 #endif
     return MINI_OS_OK;
@@ -145,7 +146,7 @@ mini_os_err_t mini_os_semaphore_to_binary(mini_os_semaphore_t* semaphore)
         return ret;
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     /* Reject if any unit is held or waiters are parked; shrinking capacity would drop owed gives. */
     if (semaphore->count != semaphore->max_count || !mini_os_list_is_empty(&semaphore->wait_list))
     {
@@ -156,7 +157,7 @@ mini_os_err_t mini_os_semaphore_to_binary(mini_os_semaphore_t* semaphore)
         semaphore->max_count = 1u;
         semaphore->count = 1u;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
     return ret;
 }
 
@@ -173,7 +174,7 @@ mini_os_err_t mini_os_semaphore_to_counting(mini_os_semaphore_t* semaphore, mini
         return ret;
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     if (semaphore->max_count != 1u)
     {
         ret = MINI_OS_ERR_NOTSUPP;
@@ -183,7 +184,7 @@ mini_os_err_t mini_os_semaphore_to_counting(mini_os_semaphore_t* semaphore, mini
         /* Keep count intact: widening never loses an in-flight or published unit. */
         semaphore->max_count = max_count;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
     return ret;
 }
 
@@ -207,26 +208,31 @@ static mini_os_err_t mini_os_semaphore_delete_common(mini_os_semaphore_t* semaph
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     if (mini_os_obj_user_count(&semaphore->obj) > 1u && mini_os_obj_is_kill_enabled(&semaphore->obj) == MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         return MINI_OS_ERR_REJECT;
     }
     if (!mini_os_list_is_empty(&semaphore->wait_list))
     {
         if (mini_os_obj_is_kill_enabled(&semaphore->obj) == MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&semaphore->obj, irq);
             return MINI_OS_ERR_REJECT;
         }
         killed = mini_os_semaphore_kill_waiters(semaphore, is_static);
     }
 #if MINI_OS_FIND_BY_NAME
-    mini_os_list_remove(&semaphore->g_list_node);
+    {
+        mini_os_irq_t reg_irq = mini_os_registry_lock_enter();
+
+        mini_os_list_remove(&semaphore->g_list_node);
+        mini_os_registry_lock_exit(reg_irq);
+    }
 #endif
     (void)mini_os_obj_request_destroy(&semaphore->obj, semaphore, sizeof(mini_os_semaphore_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
 
     if (killed != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -269,9 +275,9 @@ mini_os_err_t mini_os_semaphore_get_count(mini_os_semaphore_t* semaphore, mini_o
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     *count = semaphore->count;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
     return MINI_OS_OK;
 }
 
@@ -296,21 +302,21 @@ mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tic
     if (err != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     if (semaphore->count > 0u)
     {
         semaphore->count--;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         err = MINI_OS_OK;
     }
     else if (timeout_tick == 0)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         err = MINI_OS_ERR_AGAIN;
     }
     else if (mini_os_thread_get_current() == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         err = MINI_OS_ERR_INVAL;
     }
     else
@@ -349,21 +355,21 @@ mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     woken = mini_os_semaphore_wake_one(semaphore);
     if (woken != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         (void)mini_os_schedule_preempt();
         return MINI_OS_OK;
     }
     if (semaphore->count >= semaphore->max_count)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         return MINI_OS_ERR_BUSY;
     }
     semaphore->count++;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
     return MINI_OS_OK;
 }
 
@@ -383,20 +389,20 @@ mini_os_err_t mini_os_semaphore_give_isr(mini_os_semaphore_t* semaphore)
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&semaphore->obj);
     woken = mini_os_semaphore_wake_one(semaphore);
     if (woken != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         return MINI_OS_OK;
     }
     if (semaphore->count >= semaphore->max_count)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
         return MINI_OS_ERR_BUSY;
     }
     semaphore->count++;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
     return MINI_OS_OK;
 }
 
@@ -409,7 +415,7 @@ mini_os_semaphore_t* mini_os_semaphore_find_by_name(const char* name)
 
     if (name == MINI_OS_NULL)
         return MINI_OS_NULL;
-    irq = mini_os_irq_save();
+    irq = mini_os_registry_lock_enter();
     if (g_semaphore_list.next != MINI_OS_NULL)
     {
         for (node = g_semaphore_list.next; node != &g_semaphore_list; node = node->next)
@@ -423,7 +429,7 @@ mini_os_semaphore_t* mini_os_semaphore_find_by_name(const char* name)
             }
         }
     }
-    mini_os_irq_restore(irq);
+    mini_os_registry_lock_exit(irq);
     return found;
 }
 #endif

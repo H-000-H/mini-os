@@ -13,7 +13,10 @@
     .syntax unified
     .thumb
 
-    .extern mini_os_current_thread
+    .extern mini_os_current_threads
+#if MINI_OS_SMP
+    .extern mini_os_port_core_id
+#endif
     .extern mini_os_schedule_switch
     .extern g_svc_cb
     .extern g_svc_arg
@@ -98,7 +101,27 @@ pendsv_handler:
 #endif
     mrs     r0, psp
 
-    ldr     r2, =mini_os_current_thread
+#if MINI_OS_SMP
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
+    mov     r3, lr
+    push    {r0, r3}
+    bl      mini_os_port_core_id
+    lsls    r0, r0, #2
+    ldr     r2, =mini_os_current_threads
+    adds    r2, r2, r0
+    pop     {r0, r3}
+    mov     lr, r3
+#else
+    push    {r0, lr}
+    bl      mini_os_port_core_id
+    lsls    r0, r0, #2
+    ldr     r2, =mini_os_current_threads
+    adds    r2, r2, r0
+    pop     {r0, lr}
+#endif
+#else
+    ldr     r2, =mini_os_current_threads
+#endif
     ldr     r1, [r2]
 
     cmp     r1, #0
@@ -210,7 +233,14 @@ pendsv_handler:
     .thumb_func
     .type mini_os_start_first_thread, %function
 mini_os_start_first_thread:
-    ldr     r2, =mini_os_current_thread
+#if MINI_OS_SMP
+    bl      mini_os_port_core_id
+    lsls    r0, r0, #2
+    ldr     r2, =mini_os_current_threads
+    adds    r2, r2, r0
+#else
+    ldr     r2, =mini_os_current_threads
+#endif
     ldr     r0, [r2]
     ldr     r0, [r0]
 
@@ -289,6 +319,20 @@ mini_os_barrier:
     isb
     bx      lr
 
+    .global mini_os_wfe
+    .thumb_func
+    .type mini_os_wfe, %function
+mini_os_wfe:
+    wfe
+    bx      lr
+
+    .global mini_os_sev
+    .thumb_func
+    .type mini_os_sev, %function
+mini_os_sev:
+    sev
+    bx      lr
+
     .global mini_os_wfi
     .thumb_func
     .type mini_os_wfi, %function
@@ -302,6 +346,17 @@ mini_os_wfi:
 mini_os_pause:
     yield
     bx      lr
+
+#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
+    .global mini_os_fpu_sync
+    .thumb_func
+    .type mini_os_fpu_sync, %function
+mini_os_fpu_sync:
+    vmrs    r0, fpscr
+    dsb
+    isb
+    bx      lr
+#endif
 
 @ Set NVIC IRQ priority (r0 = irq, r1 = priority; shifted into top MINI_OS_NVIC_PRIO_BITS bits).
     .global mini_os_nvic_set_priority

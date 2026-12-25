@@ -25,6 +25,7 @@ static const test_phase_t k_phases[] = {
     {"timer & concurrency stress", t07_timer_and_stress},
     {"permission whitelist, topic pub-sub & zero-copy mbox", t08_permission_and_ipc},
     {"hardware MPU sandbox, SVC gate & MemManage isolation", t09_mpu_isolation},
+    {"SMP IPI mailbox & per-core lock-free workqueue", t10_ipi_and_workqueue},
 };
 
 static int is_delim(char c) { return c == ',' || c == ';' || c == ' '; }

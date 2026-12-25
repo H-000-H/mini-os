@@ -6,6 +6,7 @@
  */
 #include <mutex.h>
 
+#include "critical_internal.h"
 #include "minierr.h"
 #include <list.h>
 #include <memory.h>
@@ -43,6 +44,7 @@ static mini_os_uint8_t mini_os_mutex_highest_waiter(mini_os_mutex_t* mutex)
 {
     mini_os_list_t* node;
     mini_os_uint8_t highest = MINI_OS_PRIORITY;
+    mini_os_irq_t   irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
 
     for (node = mutex->semaphore.wait_list.next; node != &mutex->semaphore.wait_list; node = node->next)
     {
@@ -51,6 +53,7 @@ static mini_os_uint8_t mini_os_mutex_highest_waiter(mini_os_mutex_t* mutex)
         if (waiter->priority < highest)
             highest = waiter->priority;
     }
+    mini_os_wait_lock_exit(&mutex->semaphore.obj, irq);
     return highest;
 }
 
@@ -79,6 +82,7 @@ static mini_os_tick_t mini_os_mutex_earliest_waiter_deadline(mini_os_mutex_t* mu
 {
     mini_os_list_t* node;
     mini_os_tick_t  earliest = 0;
+    mini_os_irq_t   irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
 
     for (node = mutex->semaphore.wait_list.next; node != &mutex->semaphore.wait_list; node = node->next)
     {
@@ -88,6 +92,7 @@ static mini_os_tick_t mini_os_mutex_earliest_waiter_deadline(mini_os_mutex_t* mu
         if (deadline != 0 && (earliest == 0 || mini_os_deadline_before(deadline, earliest) != MINI_OS_FALSE))
             earliest = deadline;
     }
+    mini_os_wait_lock_exit(&mutex->semaphore.obj, irq);
     return earliest;
 }
 
@@ -150,9 +155,9 @@ static void mini_os_mutex_propagate(mini_os_thread_t* thread, mini_os_uint8_t ex
 }
 
 /* Abort all parked waiters on destroy/owner-death with MINI_OS_ERR_TIMEOUT; clear wait_mutex
- * first (and settle static refs on delete_static) so their wakeup path never touches a freed
- * or reused mutex. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_mutex_kill_waiters(mini_os_mutex_t* mutex, mini_os_bool_t detach_static)
+ * first (and settle static semaphore refs; deferring outer mutex obj ref count so no two
+ * Level 3 wait_locks are ever nested). Caller holds mutex_lock and wait_lock(&mutex->semaphore.obj). */
+static mini_os_bool_t mini_os_mutex_kill_waiters(mini_os_mutex_t* mutex, mini_os_bool_t detach_static, mini_os_uint16_t* out_detached_outer)
 {
     mini_os_list_t* node;
     mini_os_list_t* next;
@@ -167,7 +172,19 @@ static mini_os_bool_t mini_os_mutex_kill_waiters(mini_os_mutex_t* mutex, mini_os
         if (detach_static != MINI_OS_FALSE)
         {
             mini_os_sync_wait_ref_detach(thread, &mutex->semaphore.obj);
-            mini_os_sync_wait_ref_detach(thread, &mutex->obj);
+            if (out_detached_outer != MINI_OS_NULL)
+            {
+                mini_os_uint8_t i;
+
+                for (i = 0u; i < thread->wait_ref_depth; i++)
+                {
+                    if (thread->wait_refs[i].obj == &mutex->obj)
+                    {
+                        thread->wait_refs[i].obj = MINI_OS_NULL;
+                        (*out_detached_outer)++;
+                    }
+                }
+            }
         }
         mini_os_sync_wake_thread(thread, MINI_OS_SYNC_WAKE_TIMEOUT);
         woken = MINI_OS_TRUE;
@@ -195,11 +212,11 @@ static mini_os_err_t mini_os_mutex_init(mini_os_mutex_t* mutex, const char* name
 
 #if MINI_OS_FIND_BY_NAME
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_registry_lock_enter();
 
         mini_os_list_init(&mutex->g_list_node);
         mini_os_list_tail(&mutex->g_list_node, &g_mutex_list);
-        mini_os_irq_restore(irq);
+        mini_os_registry_lock_exit(irq);
     }
 #endif
     return MINI_OS_OK;
@@ -275,82 +292,92 @@ mini_os_err_t mini_os_mutex_lock(mini_os_mutex_t* mutex, mini_os_tick_t timeout_
     if (ret != MINI_OS_OK)
         return ret;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_mutex_lock_enter();
     current = mini_os_thread_get_current();
     if (current == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         ret = MINI_OS_ERR_INVAL;
     }
-    else if (mutex->semaphore.count > 0u)
+    else if (mini_os_obj_is_destroyed(&mutex->obj) != MINI_OS_FALSE)
     {
-        mutex->semaphore.count--;
-        mutex->owner = current;
-        mutex->depth = 1u;
-        mini_os_list_tail(&mutex->hold_node, &current->hold_list);
-        mini_os_irq_restore(irq);
-        ret = MINI_OS_OK;
-    }
-    else if (mutex->owner == current)
-    {
-        if (mutex->is_recursive == MINI_OS_FALSE)
-        {
-            mini_os_irq_restore(irq);
-            ret = MINI_OS_ERR_BUSY;
-        }
-        else if (mutex->depth == MINI_OS_UINT8_MAX)
-        {
-            mini_os_irq_restore(irq);
-            ret = MINI_OS_ERR_BUSY;
-        }
-        else
-        {
-            mutex->depth++;
-            mini_os_irq_restore(irq);
-            ret = MINI_OS_OK;
-        }
-    }
-    else if (timeout_tick == 0)
-    {
-        mini_os_irq_restore(irq);
-        ret = MINI_OS_ERR_AGAIN;
+        mini_os_mutex_lock_exit(irq);
+        ret = MINI_OS_ERR_DEAD;
     }
     else
     {
-        if (mutex->owner != MINI_OS_NULL)
-        {
-            /* Pass our priority/deadline via extra since we are not on wait_list yet. */
-            current->wait_mutex = mutex;
-            mini_os_mutex_propagate(mutex->owner, current->priority, MINI_OS_MUTEX_DEADLINE_OF(current), 0u);
-        }
-        /* Track outer mutex ref on TCB so thread deletion while parked inside semaphore_take() drops it. */
-        mini_os_sync_wait_ref_push(current, &mutex->obj, mutex, sizeof(mini_os_mutex_t));
-        mini_os_irq_restore(irq);
+        mini_os_irq_t sem_irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
 
-        ret = mini_os_semaphore_take(&mutex->semaphore, timeout_tick);
-
-        irq = mini_os_irq_save();
-        ref_held = mini_os_sync_wait_ref_pop(current);
-        parked_on = current->wait_mutex;
-        current->wait_mutex = MINI_OS_NULL;
-        if (ret == MINI_OS_OK)
+        if (mutex->semaphore.count > 0u)
         {
+            mutex->semaphore.count--;
+            mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
             mutex->owner = current;
             mutex->depth = 1u;
             mini_os_list_tail(&mutex->hold_node, &current->hold_list);
-            /* Inherit requirements from any waiters still queued behind us. */
-            mini_os_mutex_propagate(current, MINI_OS_PRIORITY, 0, 0u);
+            mini_os_mutex_lock_exit(irq);
+            ret = MINI_OS_OK;
         }
-        else if (ref_held != MINI_OS_FALSE && ret == MINI_OS_ERR_TIMEOUT && parked_on == mutex && mutex->owner != MINI_OS_NULL)
+        else
         {
-            /* Drop our boost; parked_on is NULL if kill-delete or suspend already detached us. */
-            mini_os_mutex_propagate(mutex->owner, MINI_OS_PRIORITY, 0, 0u);
-        }
-        mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
+            if (mutex->owner == current)
+            {
+                if (mutex->is_recursive == MINI_OS_FALSE || mutex->depth == MINI_OS_UINT8_MAX)
+                {
+                    mini_os_mutex_lock_exit(irq);
+                    ret = MINI_OS_ERR_BUSY;
+                }
+                else
+                {
+                    mutex->depth++;
+                    mini_os_mutex_lock_exit(irq);
+                    ret = MINI_OS_OK;
+                }
+            }
+            else if (timeout_tick == 0)
+            {
+                mini_os_mutex_lock_exit(irq);
+                ret = MINI_OS_ERR_AGAIN;
+            }
+            else
+            {
+                if (mutex->owner != MINI_OS_NULL)
+                {
+                    /* Pass our priority/deadline via extra since we are not on wait_list yet. */
+                    current->wait_mutex = mutex;
+                    mini_os_mutex_propagate(mutex->owner, current->priority, MINI_OS_MUTEX_DEADLINE_OF(current), 0u);
+                }
+                /* Track outer mutex ref on TCB so thread deletion while parked inside semaphore_take() drops it. */
+                mini_os_sync_wait_ref_push(current, &mutex->obj, mutex, sizeof(mini_os_mutex_t));
+                mini_os_mutex_lock_exit(irq);
+
+                ret = mini_os_semaphore_take(&mutex->semaphore, timeout_tick);
+
+                irq = mini_os_mutex_lock_enter();
+                ref_held = mini_os_sync_wait_ref_pop(current);
+                parked_on = current->wait_mutex;
+                current->wait_mutex = MINI_OS_NULL;
+                if (ret == MINI_OS_OK)
+                {
+                    mutex->owner = current;
+                    mutex->depth = 1u;
+                    mini_os_list_tail(&mutex->hold_node, &current->hold_list);
+                    /* Inherit requirements from any waiters still queued behind us. */
+                    mini_os_mutex_propagate(current, MINI_OS_PRIORITY, 0, 0u);
+                }
+                else if (ref_held != MINI_OS_FALSE && ret == MINI_OS_ERR_TIMEOUT && parked_on == mutex && mutex->owner != MINI_OS_NULL)
+                {
+                    /* Drop our boost; parked_on is NULL if kill-delete or suspend already detached us. */
+                    mini_os_mutex_propagate(mutex->owner, MINI_OS_PRIORITY, 0, 0u);
+                }
+                mini_os_mutex_lock_exit(irq);
 #if MINI_OS_PERMISSION
-        if (ref_held != MINI_OS_FALSE && ret == MINI_OS_ERR_TIMEOUT && mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW) != MINI_OS_OK)
-            ret = MINI_OS_ERR_PERM;
+                if (ref_held != MINI_OS_FALSE && ret == MINI_OS_ERR_TIMEOUT && mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW) != MINI_OS_OK)
+                    ret = MINI_OS_ERR_PERM;
 #endif
+            }
+        }
     }
     if (ref_held != MINI_OS_FALSE)
         mini_os_obj_release(&mutex->obj, mutex, sizeof(mini_os_mutex_t));
@@ -373,11 +400,11 @@ mini_os_err_t mini_os_mutex_unlock(mini_os_mutex_t* mutex)
         return MINI_OS_ERR_ISR;
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_mutex_lock_enter();
     current = mini_os_thread_get_current();
     if (current == MINI_OS_NULL || mutex->owner != current)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
 #if MINI_OS_PERMISSION
         if (mini_os_permission_check_current(&mutex->obj, MINI_OS_PERM_RW) != MINI_OS_OK)
             return MINI_OS_ERR_PERM;
@@ -387,14 +414,14 @@ mini_os_err_t mini_os_mutex_unlock(mini_os_mutex_t* mutex)
     mutex->depth--;
     if (mutex->depth > 0u)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_OK;
     }
-    /* Drop this mutex's PI/DI boost under IRQ lock before semaphore_give() wakes a waiter and yields. */
+    /* Drop this mutex's PI/DI boost under mutex lock before semaphore_give() wakes a waiter and yields. */
     mini_os_list_remove(&mutex->hold_node);
     mutex->owner = MINI_OS_NULL;
     mini_os_mutex_propagate(current, MINI_OS_PRIORITY, 0, 0u);
-    mini_os_irq_restore(irq);
+    mini_os_mutex_lock_exit(irq);
 
     return mini_os_semaphore_give(&mutex->semaphore);
 }
@@ -403,6 +430,7 @@ mini_os_err_t mini_os_mutex_lock_isr(mini_os_mutex_t* mutex)
 {
     mini_os_thread_t* current;
     mini_os_irq_t     irq;
+    mini_os_irq_t     sem_irq;
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
@@ -415,34 +443,37 @@ mini_os_err_t mini_os_mutex_lock_isr(mini_os_mutex_t* mutex)
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_mutex_lock_enter();
     current = mini_os_thread_get_current();
     if (current == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_ERR_INVAL;
     }
+    sem_irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
     if (mutex->semaphore.count > 0u)
     {
         mutex->semaphore.count--;
+        mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
         mutex->owner = current;
         mutex->depth = 1u;
         mini_os_list_tail(&mutex->hold_node, &current->hold_list);
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_OK;
     }
+    mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
     if (mutex->owner == current)
     {
         if (mutex->is_recursive == MINI_OS_FALSE || mutex->depth == MINI_OS_UINT8_MAX)
         {
-            mini_os_irq_restore(irq);
+            mini_os_mutex_lock_exit(irq);
             return MINI_OS_ERR_BUSY;
         }
         mutex->depth++;
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_OK;
     }
-    mini_os_irq_restore(irq);
+    mini_os_mutex_lock_exit(irq);
     return MINI_OS_ERR_AGAIN;
 }
 
@@ -462,23 +493,23 @@ mini_os_err_t mini_os_mutex_unlock_isr(mini_os_mutex_t* mutex)
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_mutex_lock_enter();
     current = mini_os_thread_get_current();
     if (current == MINI_OS_NULL || mutex->owner != current)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_ERR_INVAL;
     }
     mutex->depth--;
     if (mutex->depth > 0u)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_OK;
     }
     mini_os_list_remove(&mutex->hold_node);
     mutex->owner = MINI_OS_NULL;
     mini_os_mutex_propagate(current, MINI_OS_PRIORITY, 0, 0u);
-    mini_os_irq_restore(irq);
+    mini_os_mutex_lock_exit(irq);
 
     /* Wake only; caller invokes mini_os_schedule_yield_isr() before ISR exit. */
     return mini_os_semaphore_give_isr(&mutex->semaphore);
@@ -507,9 +538,9 @@ mini_os_err_t mini_os_mutex_priority_recompute(mini_os_thread_t* thread)
 
     if (thread == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    irq = mini_os_irq_save();
+    irq = mini_os_mutex_lock_enter();
     mini_os_mutex_propagate(thread, MINI_OS_PRIORITY, 0, 0u);
-    mini_os_irq_restore(irq);
+    mini_os_mutex_lock_exit(irq);
     return MINI_OS_OK;
 }
 
@@ -523,21 +554,24 @@ mini_os_bool_t mini_os_mutex_kill_held(mini_os_thread_t* thread)
     if (thread == MINI_OS_NULL)
         return MINI_OS_FALSE;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_mutex_lock_enter();
     for (node = thread->hold_list.next; node != &thread->hold_list; node = next)
     {
         mini_os_mutex_t* mutex = mini_os_container_of(node, mini_os_mutex_t, hold_node);
+        mini_os_irq_t    sem_irq;
 
         next = node->next;
         /* Fail waiters and republish unit rather than handing over potentially inconsistent state. */
-        if (mini_os_mutex_kill_waiters(mutex, MINI_OS_FALSE) != MINI_OS_FALSE)
+        sem_irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
+        if (mini_os_mutex_kill_waiters(mutex, MINI_OS_FALSE, MINI_OS_NULL) != MINI_OS_FALSE)
             woken = MINI_OS_TRUE;
+        mutex->semaphore.count = mutex->semaphore.max_count;
+        mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
         mini_os_list_remove(&mutex->hold_node);
         mutex->owner = MINI_OS_NULL;
         mutex->depth = 0u;
-        mutex->semaphore.count = mutex->semaphore.max_count;
     }
-    mini_os_irq_restore(irq);
+    mini_os_mutex_lock_exit(irq);
     return woken;
 }
 
@@ -545,8 +579,13 @@ mini_os_bool_t mini_os_mutex_kill_held(mini_os_thread_t* thread)
  * unless kill is armed. Reclaimed when the last reference drops. */
 static mini_os_err_t mini_os_mutex_delete_common(mini_os_mutex_t* mutex, mini_os_bool_t is_static)
 {
-    mini_os_bool_t woken = MINI_OS_FALSE;
-    mini_os_irq_t  irq;
+    mini_os_bool_t   woken = MINI_OS_FALSE;
+    mini_os_bool_t   kill_enabled;
+    mini_os_bool_t   reject = MINI_OS_FALSE;
+    mini_os_uint16_t detached_outer = 0u;
+    mini_os_irq_t    obj_irq;
+    mini_os_irq_t    sem_irq;
+    mini_os_irq_t    irq;
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
@@ -561,28 +600,38 @@ static mini_os_err_t mini_os_mutex_delete_common(mini_os_mutex_t* mutex, mini_os
     }
 #endif
 
-    irq = mini_os_irq_save();
-    if (mini_os_obj_user_count(&mutex->obj) > 1u && mini_os_obj_is_kill_enabled(&mutex->obj) == MINI_OS_FALSE)
+    irq = mini_os_mutex_lock_enter();
+    obj_irq = mini_os_wait_lock_enter(&mutex->obj);
+    kill_enabled = mini_os_obj_is_kill_enabled(&mutex->obj);
+    if (mini_os_obj_user_count(&mutex->obj) > 1u && kill_enabled == MINI_OS_FALSE)
+        reject = MINI_OS_TRUE;
+    mini_os_wait_lock_exit(&mutex->obj, obj_irq);
+    if (reject != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_ERR_REJECT;
     }
+
+    sem_irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
     if (mutex->semaphore.count == 0u && mutex->owner == MINI_OS_NULL && mini_os_list_is_empty(&mutex->semaphore.wait_list))
     {
         /* Unit in flight: handed to a woken taker that has not claimed ownership yet. */
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
+        mini_os_mutex_lock_exit(irq);
         return MINI_OS_ERR_REJECT;
     }
     if (!mini_os_list_is_empty(&mutex->semaphore.wait_list) || mutex->owner != MINI_OS_NULL)
     {
         mini_os_thread_t* owner;
 
-        if (mini_os_obj_is_kill_enabled(&mutex->obj) == MINI_OS_FALSE)
+        if (kill_enabled == MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
+            mini_os_mutex_lock_exit(irq);
             return MINI_OS_ERR_REJECT;
         }
-        woken = mini_os_mutex_kill_waiters(mutex, is_static);
+        woken = mini_os_mutex_kill_waiters(mutex, is_static, &detached_outer);
+        mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
         owner = mutex->owner;
         mini_os_list_remove(&mutex->hold_node);
         mutex->owner = MINI_OS_NULL;
@@ -592,11 +641,34 @@ static mini_os_err_t mini_os_mutex_delete_common(mini_os_mutex_t* mutex, mini_os
             mini_os_mutex_propagate(owner, MINI_OS_PRIORITY, 0, 0u);
         }
     }
+    else
+    {
+        mini_os_wait_lock_exit(&mutex->semaphore.obj, sem_irq);
+    }
+
+    obj_irq = mini_os_wait_lock_enter(&mutex->obj);
+    if (mini_os_obj_is_kill_enabled(&mutex->obj) == MINI_OS_FALSE && mini_os_obj_user_count(&mutex->obj) > 1u)
+    {
+        mini_os_wait_lock_exit(&mutex->obj, obj_irq);
+        mini_os_mutex_lock_exit(irq);
+        return MINI_OS_ERR_REJECT;
+    }
+    while (detached_outer > 0u && mutex->obj.obj_ref > 0u)
+    {
+        mutex->obj.obj_ref = (mini_os_uint8_t)(mutex->obj.obj_ref - 1u);
+        detached_outer--;
+    }
 #if MINI_OS_FIND_BY_NAME
-    mini_os_list_remove(&mutex->g_list_node);
+    {
+        mini_os_irq_t reg_irq = mini_os_registry_lock_enter();
+
+        mini_os_list_remove(&mutex->g_list_node);
+        mini_os_registry_lock_exit(reg_irq);
+    }
 #endif
     (void)mini_os_obj_request_destroy(&mutex->obj, mutex, sizeof(mini_os_mutex_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mutex->obj, obj_irq);
+    mini_os_mutex_lock_exit(irq);
 
     if (woken != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -616,7 +688,7 @@ mini_os_mutex_t* mini_os_mutex_find_by_name(const char* name)
 
     if (name == MINI_OS_NULL)
         return MINI_OS_NULL;
-    irq = mini_os_irq_save();
+    irq = mini_os_registry_lock_enter();
     if (g_mutex_list.next != MINI_OS_NULL)
     {
         for (node = g_mutex_list.next; node != &g_mutex_list; node = node->next)
@@ -630,7 +702,7 @@ mini_os_mutex_t* mini_os_mutex_find_by_name(const char* name)
             }
         }
     }
-    mini_os_irq_restore(irq);
+    mini_os_registry_lock_exit(irq);
     return found;
 }
 #endif

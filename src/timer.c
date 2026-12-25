@@ -6,6 +6,7 @@
  */
 #include <timer.h>
 
+#include "critical_internal.h"
 #include "minierr.h"
 #include <list.h>
 #include <memory.h>
@@ -376,11 +377,11 @@ static mini_os_err_t timer_init(mini_os_timer_t* timer, const char* name, mini_o
     mini_os_list_init(&timer->list_node);
 #if MINI_OS_FIND_BY_NAME
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_registry_lock_enter();
 
         mini_os_list_init(&timer->list_name_node);
         mini_os_list_tail(&timer->list_name_node, &s_mini_os_timer_list);
-        mini_os_irq_restore(irq);
+        mini_os_registry_lock_exit(irq);
     }
 #endif
     return MINI_OS_OK;
@@ -433,9 +434,9 @@ static mini_os_timer_t* timer_create_policy(const char* name, mini_os_timer_call
     eff_init = (init_delay > 0) ? init_delay : period;
     if (scatter_max > 0u)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_timer_lock_enter();
         eff_init = timer_scatter_delay(eff_init, scatter_max);
-        mini_os_irq_restore(irq);
+        mini_os_timer_lock_exit(irq);
         extra_flags |= (mini_os_uint8_t)MINI_OS_TIMER_FLAG_SCATTER;
     }
 
@@ -514,10 +515,13 @@ static void timer_run_soft_callbacks(void)
 
     for (;;)
     {
-        irq = mini_os_irq_save();
+        mini_os_timer_callback cb;
+        void*                  arg;
+
+        irq = mini_os_timer_lock_enter();
         if (mini_os_list_is_empty(&s_soft_pending))
         {
-            mini_os_irq_restore(irq);
+            mini_os_timer_lock_exit(irq);
             break;
         }
         node = s_soft_pending.next;
@@ -527,10 +531,52 @@ static void timer_run_soft_callbacks(void)
             timer_wheel_insert(timer);
         else
             timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
-        mini_os_irq_restore(irq);
+        cb = timer->callback;
+        arg = timer->arg;
+        mini_os_timer_lock_exit(irq);
 
-        if (timer->callback != MINI_OS_NULL)
-            timer->callback(timer->arg);
+        if (cb != MINI_OS_NULL)
+            cb(arg);
+    }
+}
+
+/* Dispatch collected HARD callbacks and signal timer service thread if SOFT timers expired.
+ * Runs timer_lock around each list pop/re-arm and drops timer_lock before invoking cb or
+ * giving s_timer_sem (which acquires Level 3 wait_lock). */
+static void timer_dispatch_collected(mini_os_list_t* expired_hard, mini_os_bool_t wake)
+{
+    for (;;)
+    {
+        mini_os_irq_t          irq = mini_os_timer_lock_enter();
+        mini_os_list_t*        node;
+        mini_os_timer_t*       timer;
+        mini_os_timer_callback cb;
+        void*                  arg;
+
+        if (mini_os_list_is_empty(expired_hard) != MINI_OS_FALSE)
+        {
+            mini_os_timer_lock_exit(irq);
+            break;
+        }
+        node = expired_hard->next;
+        timer = mini_os_container_of(node, mini_os_timer_t, list_node);
+        mini_os_list_remove(node);
+        if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
+            timer_wheel_insert(timer);
+        else
+            timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
+        cb = timer->callback;
+        arg = timer->arg;
+        mini_os_timer_lock_exit(irq);
+
+        if (cb != MINI_OS_NULL)
+            cb(arg);
+    }
+
+    if (wake != MINI_OS_FALSE)
+    {
+        (void)mini_os_semaphore_give_isr(&s_timer_sem);
+        (void)mini_os_schedule_yield_isr();
     }
 }
 
@@ -549,21 +595,21 @@ static void mini_os_timer_thread_entry(void* param)
  * initialized yet when pre-main constructors run). */
 static void timer_thread_ensure(void)
 {
-    mini_os_irq_t irq = mini_os_irq_save();
+    mini_os_irq_t irq = mini_os_timer_lock_enter();
 
     if (s_timer_thread != MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_timer_lock_exit(irq);
         return;
     }
     s_timer_thread = &s_timer_tcb;
-    mini_os_irq_restore(irq);
+    mini_os_timer_lock_exit(irq);
 
     if (mini_os_thread_create_static(MINI_OS_TIMER_THREAD_NAME, MINI_OS_TIMER_THREAD_STACK_SIZE, MINI_OS_TIMER_THREAD_PRIORITY, mini_os_timer_thread_entry, MINI_OS_NULL, s_timer_stack, &s_timer_tcb) == MINI_OS_NULL)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_timer_lock_enter();
         s_timer_thread = MINI_OS_NULL;
-        mini_os_irq_restore(irq);
+        mini_os_timer_lock_exit(irq);
     }
 }
 
@@ -575,14 +621,14 @@ mini_os_err_t mini_os_timer_start(mini_os_timer_t* timer)
         return MINI_OS_ERR_INVAL;
     if ((timer->flag & MINI_OS_TIMER_FLAG_SOFT) != 0u)
         timer_thread_ensure();
-    irq = mini_os_irq_save();
+    irq = mini_os_timer_lock_enter();
     timer_unlink(timer);
 #if MINI_OS_TICK_WHEEL_OPT
     timer_wheel_insert_delay(timer, (mini_os_uint32_t)timer->init_tick);
 #else
     timer_wheel_insert(timer);
 #endif
-    mini_os_irq_restore(irq);
+    mini_os_timer_lock_exit(irq);
     return MINI_OS_OK;
 }
 
@@ -592,9 +638,9 @@ mini_os_err_t mini_os_timer_stop(mini_os_timer_t* timer)
 
     if (timer == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    irq = mini_os_irq_save();
+    irq = mini_os_timer_lock_enter();
     timer_unlink(timer);
-    mini_os_irq_restore(irq);
+    mini_os_timer_lock_exit(irq);
     return MINI_OS_OK;
 }
 
@@ -608,13 +654,18 @@ static mini_os_err_t mini_os_timer_delete_common(mini_os_timer_t* timer, mini_os
     if (mini_os_obj_is_static(&timer->obj) != is_static)
         return MINI_OS_ERR_NOTSUPP;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_timer_lock_enter();
     timer_unlink(timer);
+    mini_os_timer_lock_exit(irq);
 #if MINI_OS_FIND_BY_NAME
-    mini_os_list_remove(&timer->list_name_node);
+    {
+        mini_os_irq_t reg_irq = mini_os_registry_lock_enter();
+
+        mini_os_list_remove(&timer->list_name_node);
+        mini_os_registry_lock_exit(reg_irq);
+    }
 #endif
     (void)mini_os_obj_request_destroy(&timer->obj, timer, sizeof(mini_os_timer_t));
-    mini_os_irq_restore(irq);
     return MINI_OS_OK;
 }
 
@@ -629,7 +680,7 @@ mini_os_err_t mini_os_timer_set_trigger_tick(mini_os_timer_t* timer, mini_os_tic
 
     if (timer == MINI_OS_NULL || trigger_tick <= 0)
         return MINI_OS_ERR_INVAL;
-    irq = mini_os_irq_save();
+    irq = mini_os_timer_lock_enter();
     was_active = (mini_os_bool_t)((timer->flag & MINI_OS_TIMER_FLAG_ACTIVE) != 0u);
     timer_unlink(timer);
     timer->trigger_tick = trigger_tick;
@@ -638,7 +689,7 @@ mini_os_err_t mini_os_timer_set_trigger_tick(mini_os_timer_t* timer, mini_os_tic
 #endif
     if (was_active != MINI_OS_FALSE)
         timer_wheel_insert(timer);
-    mini_os_irq_restore(irq);
+    mini_os_timer_lock_exit(irq);
     return MINI_OS_OK;
 }
 
@@ -648,10 +699,10 @@ mini_os_err_t mini_os_timer_set_callback(mini_os_timer_t* timer, mini_os_timer_c
 
     if (timer == MINI_OS_NULL || cb == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    irq = mini_os_irq_save();
+    irq = mini_os_timer_lock_enter();
     timer->callback = cb;
     timer->arg = arg;
-    mini_os_irq_restore(irq);
+    mini_os_timer_lock_exit(irq);
     return MINI_OS_OK;
 }
 
@@ -711,57 +762,35 @@ static void timer_collect_due_slot(mini_os_uint32_t slot, mini_os_uint32_t now, 
     }
 }
 
-/* Dispatch collected HARD callbacks and signal timer service thread if SOFT timers expired. */
-static void timer_dispatch_collected(mini_os_list_t* expired_hard, mini_os_bool_t wake)
-{
-    mini_os_list_t*  node;
-    mini_os_timer_t* timer;
-
-    while (mini_os_list_is_empty(expired_hard) == MINI_OS_FALSE)
-    {
-        node = expired_hard->next;
-        timer = mini_os_container_of(node, mini_os_timer_t, list_node);
-        mini_os_list_remove(node);
-        if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
-            timer_wheel_insert(timer);
-        else
-            timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
-        if (timer->callback != MINI_OS_NULL)
-            timer->callback(timer->arg);
-    }
-
-    if (wake != MINI_OS_FALSE)
-    {
-        (void)mini_os_semaphore_give_isr(&s_timer_sem);
-        (void)mini_os_schedule_yield_isr();
-    }
-}
-
 void mini_os_timer_tick(void)
 {
-    mini_os_list_t expired_hard;
-    mini_os_bool_t wake = MINI_OS_FALSE;
+    mini_os_list_t   expired_hard;
+    mini_os_bool_t   wake = MINI_OS_FALSE;
+    mini_os_uint32_t now = g_global_tick;
+    mini_os_irq_t    irq = mini_os_timer_lock_enter();
 
     s_timer_slot = (s_timer_slot + 1u == (mini_os_uint32_t)MINI_OS_TICK_WHEEL) ? 0u : (s_timer_slot + 1u);
-    if ((s_timer_slot_bitmap & (1u << s_timer_slot)) == 0u)
+    if ((s_timer_slot_bitmap & (1u << s_timer_slot)) == 0u || (mini_os_int32_t)(s_timer_slot_min[s_timer_slot] - now) > 0)
+    {
+        mini_os_timer_lock_exit(irq);
         return;
-    if ((mini_os_int32_t)(s_timer_slot_min[s_timer_slot] - g_global_tick) > 0)
-        return;
+    }
 
     mini_os_list_init(&expired_hard);
-    timer_collect_due_slot(s_timer_slot, g_global_tick, &expired_hard, &wake);
+    timer_collect_due_slot(s_timer_slot, now, &expired_hard, &wake);
+    mini_os_timer_lock_exit(irq);
     timer_dispatch_collected(&expired_hard, wake);
 }
 
 mini_os_uint32_t mini_os_timer_next_expire_delta(void)
 {
-    mini_os_irq_t    irq = mini_os_irq_save();
+    mini_os_irq_t    irq = mini_os_timer_lock_enter();
     mini_os_uint32_t now = g_global_tick;
     mini_os_uint32_t delta;
 
     if (s_timer_slot_bitmap == 0u)
     {
-        mini_os_irq_restore(irq);
+        mini_os_timer_lock_exit(irq);
         return MINI_OS_UINT32_MAX;
     }
 
@@ -789,7 +818,7 @@ mini_os_uint32_t mini_os_timer_next_expire_delta(void)
     }
 
     delta = ((mini_os_int32_t)(s_timer_nearest_expire - now) <= 0) ? 0u : (s_timer_nearest_expire - now);
-    mini_os_irq_restore(irq);
+    mini_os_timer_lock_exit(irq);
     return delta;
 }
 
@@ -804,11 +833,11 @@ void mini_os_timer_tick_advance(mini_os_uint32_t elapsed_ticks)
     if (elapsed_ticks == 0u)
         return;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_timer_lock_enter();
     s_timer_slot = mini_os_wheel_mod31(s_timer_slot + elapsed_ticks);
     if (s_timer_slot_bitmap == 0u)
     {
-        mini_os_irq_restore(irq);
+        mini_os_timer_lock_exit(irq);
         return;
     }
 
@@ -823,8 +852,8 @@ void mini_os_timer_tick_advance(mini_os_uint32_t elapsed_ticks)
         if ((mini_os_int32_t)(s_timer_slot_min[s] - now) <= 0)
             timer_collect_due_slot(s, now, &expired_hard, &wake);
     }
+    mini_os_timer_lock_exit(irq);
     timer_dispatch_collected(&expired_hard, wake);
-    mini_os_irq_restore(irq);
 }
 #else
 void mini_os_timer_tick(void)
@@ -834,6 +863,7 @@ void mini_os_timer_tick(void)
     mini_os_list_t*  next;
     mini_os_timer_t* timer;
     mini_os_bool_t   wake = MINI_OS_FALSE;
+    mini_os_irq_t    irq = mini_os_timer_lock_enter();
 
     mini_os_list_init(&expired_hard);
     s_timer_slot = (s_timer_slot + 1) & MINI_OS_TICK_WHEEL_MASK;
@@ -861,27 +891,10 @@ void mini_os_timer_tick(void)
             mini_os_list_tail(&timer->list_node, &expired_hard);
         }
     }
+    mini_os_timer_lock_exit(irq);
 
-    /* Phase 2: pop from expired_hard head one by one; if a callback stops/deletes/re-arms
-     * another timer still queued in expired_hard, timer_unlink() safely removes it first. */
-    while (mini_os_list_is_empty(&expired_hard) == MINI_OS_FALSE)
-    {
-        node = expired_hard.next;
-        timer = mini_os_container_of(node, mini_os_timer_t, list_node);
-        mini_os_list_remove(node);
-        if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
-            timer_wheel_insert(timer);
-        else
-            timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
-        if (timer->callback != MINI_OS_NULL)
-            timer->callback(timer->arg);
-    }
-
-    if (wake != MINI_OS_FALSE)
-    {
-        (void)mini_os_semaphore_give_isr(&s_timer_sem);
-        (void)mini_os_schedule_yield_isr();
-    }
+    /* Phase 2: pop from expired_hard head one by one under timer_lock and run callbacks unlocked. */
+    timer_dispatch_collected(&expired_hard, wake);
 }
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 

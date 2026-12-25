@@ -70,8 +70,14 @@ typedef enum mini_os_syscall_id
     MINI_OS_SYS_MBOX_RELEASE = 19,
 } mini_os_syscall_id_t;
 
-/** @brief Initialize ARMv7-M MPU (Region 0 Flash RX, PRIVDEFENA, MEMFAULTENA). */
+/** @brief Initialize ARMv7-M MPU on the current core (Region 0 Flash RX, Region 1 shared if active, PRIVDEFENA, MEMFAULTENA). */
 mini_os_err_t mini_os_mpu_init(void);
+
+/** @brief Return MINI_OS_TRUE if @p core_id has completed MPU initialization. */
+mini_os_bool_t mini_os_mpu_is_ready_core(mini_os_uint32_t core_id);
+
+/** @brief Lock-free reload of local core Region 1 and current unprivileged thread Regions 2..7 (called via IPI sync). */
+void mini_os_mpu_sync_local(void);
 
 /**
  * @brief Configure optional Region 1 shared memory/peripheral window accessible to unprivileged threads.

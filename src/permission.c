@@ -4,6 +4,7 @@
  * @brief Object whitelist permission layer and global payload verification hook implementation.
  * @copyright SPDX-License-Identifier: Apache-2.0
  */
+#include "critical_internal.h"
 #include "minierr.h"
 #include <memory.h>
 #include <mini_config.h>
@@ -127,10 +128,10 @@ mini_os_err_t mini_os_permission_set_verify_hook(mini_os_permission_verify_hook_
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_hook_lock_enter();
     s_verify_hook = hook;
     s_verify_context = (hook != MINI_OS_NULL) ? context : MINI_OS_NULL;
-    mini_os_irq_restore(irq);
+    mini_os_hook_lock_exit(irq);
     return MINI_OS_OK;
 }
 
@@ -156,24 +157,24 @@ mini_os_err_t mini_os_permission_enable(mini_os_obj_t* obj, mini_os_uint8_t max_
         return MINI_OS_ERR_NOMEM;
     }
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     if (mini_os_obj_is_destroyed(obj) != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         (void)mini_os_free(entries);
         (void)mini_os_free(perm);
         return MINI_OS_ERR_REJECT;
     }
     if (obj->permission != MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         (void)mini_os_free(entries);
         (void)mini_os_free(perm);
         return MINI_OS_ERR_BUSY;
     }
     mini_os_permission_init_fields(perm, entries, max_entries, (mini_os_uint8_t)(MINI_OS_PERM_FLAG_HEAP_DESC | MINI_OS_PERM_FLAG_HEAP_ENTRIES));
     obj->permission = perm;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -186,20 +187,20 @@ mini_os_err_t mini_os_permission_enable_static(mini_os_obj_t* obj, mini_os_permi
     if (obj == MINI_OS_NULL || perm_buffer == MINI_OS_NULL || entries_buffer == MINI_OS_NULL || max_entries == 0u)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     if (mini_os_obj_is_destroyed(obj) != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_REJECT;
     }
     if (obj->permission != MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_BUSY;
     }
     mini_os_permission_init_fields(perm_buffer, entries_buffer, max_entries, 0u);
     obj->permission = perm_buffer;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -213,20 +214,20 @@ mini_os_err_t mini_os_permission_disable(mini_os_obj_t* obj)
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if ((perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u || mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
     mini_os_permission_detach_internal(obj);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -237,9 +238,9 @@ mini_os_bool_t mini_os_permission_is_enabled(const mini_os_obj_t* obj)
 
     if (obj == MINI_OS_NULL)
         return MINI_OS_FALSE;
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     enabled = (obj->permission != MINI_OS_NULL) ? MINI_OS_TRUE : MINI_OS_FALSE;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return enabled;
 }
 
@@ -250,10 +251,10 @@ mini_os_bool_t mini_os_permission_is_sealed(const mini_os_obj_t* obj)
 
     if (obj == MINI_OS_NULL)
         return MINI_OS_FALSE;
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     if (obj->permission != MINI_OS_NULL && (obj->permission->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u)
         sealed = MINI_OS_TRUE;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return sealed;
 }
 
@@ -267,21 +268,21 @@ mini_os_err_t mini_os_permission_set_owner(mini_os_obj_t* obj, mini_os_thread_t*
     if (obj == MINI_OS_NULL || new_owner == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL || new_owner->state == MINI_OS_THREAD_STATE_INVALID || new_owner->state == MINI_OS_THREAD_STATE_TERMINATED)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if ((perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u || mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
     perm->owner_thread = new_owner;
     perm->owner_uid = new_owner->thread_uid;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -297,16 +298,16 @@ mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* threa
     if (obj == MINI_OS_NULL || thread == MINI_OS_NULL || perm_flags == 0u || (perm_flags & ~(mini_os_uint8_t)MINI_OS_PERM_RW) != 0u)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL || thread->state == MINI_OS_THREAD_STATE_INVALID || thread->state == MINI_OS_THREAD_STATE_TERMINATED)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if ((perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u || mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
 
@@ -328,7 +329,7 @@ mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* threa
         {
             entry->perm = perm_flags;
             mini_os_port_mpu_grant(perm->region_base, perm->region_size, thread, perm_flags);
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(obj, irq);
             return MINI_OS_OK;
         }
         if (entry->thread == MINI_OS_NULL && free_slot == MINI_OS_NULL)
@@ -337,7 +338,7 @@ mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* threa
 
     if (free_slot == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_NOSPC;
     }
 
@@ -347,7 +348,7 @@ mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* threa
     free_slot->perm = perm_flags;
     perm->used_entries++;
     mini_os_port_mpu_grant(perm->region_base, perm->region_size, thread, perm_flags);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -364,16 +365,16 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
     if (obj == MINI_OS_NULL || thread == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if ((perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u || mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
 
@@ -395,7 +396,7 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
             break;
         }
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
 
     if (found == MINI_OS_FALSE)
         return MINI_OS_ERR_NODEV;
@@ -416,16 +417,16 @@ mini_os_err_t mini_os_permission_clear(mini_os_obj_t* obj)
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if ((perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u || mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
 
@@ -447,7 +448,7 @@ mini_os_err_t mini_os_permission_clear(mini_os_obj_t* obj)
         }
     }
     perm->used_entries = 0u;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
 
     if (woken != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -464,23 +465,23 @@ mini_os_err_t mini_os_permission_set_isr_allowed(mini_os_obj_t* obj, mini_os_boo
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if ((perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED) != 0u || mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
     if (allow != MINI_OS_FALSE)
         perm->flags |= (mini_os_uint8_t)MINI_OS_PERM_FLAG_ISR_ALLOWED;
     else
         perm->flags &= (mini_os_uint8_t)~MINI_OS_PERM_FLAG_ISR_ALLOWED;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -494,20 +495,20 @@ mini_os_err_t mini_os_permission_seal(mini_os_obj_t* obj)
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     if (mini_os_permission_verify_owner_locked(perm) != MINI_OS_OK)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
     perm->flags |= (mini_os_uint8_t)MINI_OS_PERM_FLAG_SEALED;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -541,22 +542,22 @@ mini_os_err_t mini_os_permission_check(const mini_os_obj_t* obj, const mini_os_t
     if (obj == MINI_OS_NULL || required_perm == 0u)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_OK;
     }
     if (thread == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_INVAL;
     }
     entry = mini_os_permission_find_locked(perm, thread);
     if (entry != MINI_OS_NULL && (entry->perm & required_perm) == required_perm)
         err = MINI_OS_OK;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return err;
 }
 
@@ -571,29 +572,29 @@ mini_os_err_t mini_os_permission_check_current(const mini_os_obj_t* obj, mini_os
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_OK;
     }
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_ISR;
     }
     current = mini_os_thread_get_current();
     if (current == MINI_OS_NULL)
     {
         err = (perm->owner_thread == MINI_OS_NULL) ? MINI_OS_OK : MINI_OS_ERR_PERM;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return err;
     }
     entry = mini_os_permission_find_locked(perm, current);
     if (entry != MINI_OS_NULL && (entry->perm & required_perm) == required_perm)
         err = MINI_OS_OK;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return err;
 }
 
@@ -606,11 +607,11 @@ mini_os_err_t mini_os_permission_check_isr(const mini_os_obj_t* obj)
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm != MINI_OS_NULL && (perm->flags & (mini_os_uint8_t)MINI_OS_PERM_FLAG_ISR_ALLOWED) == 0u)
         err = MINI_OS_ERR_PERM;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return err;
 }
 
@@ -623,20 +624,20 @@ mini_os_err_t mini_os_permission_check_admin(const mini_os_obj_t* obj)
     if (obj == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_OK;
     }
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_ISR;
     }
     err = mini_os_permission_verify_owner_locked(perm);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return err;
 }
 
@@ -646,13 +647,13 @@ void mini_os_permission_bind_region_internal(mini_os_obj_t* obj, const void* bas
 
     if (obj == MINI_OS_NULL)
         return;
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     if (obj->permission != MINI_OS_NULL)
     {
         obj->permission->region_base = base;
         obj->permission->region_size = size;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
 }
 
 mini_os_err_t mini_os_permission_compute_digest_internal(const void* base, mini_os_size_t size, void* out_digest, mini_os_bool_t* out_active)
@@ -664,10 +665,10 @@ mini_os_err_t mini_os_permission_compute_digest_internal(const void* base, mini_
     if (base == MINI_OS_NULL || size == 0u || out_digest == MINI_OS_NULL || out_active == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_hook_lock_enter();
     hook = s_verify_hook;
     context = s_verify_context;
-    mini_os_irq_restore(irq);
+    mini_os_hook_lock_exit(irq);
 
     if (hook == MINI_OS_NULL)
     {
@@ -702,17 +703,17 @@ mini_os_err_t mini_os_permission_cursor_get_internal(const mini_os_obj_t* obj, c
     if (obj == MINI_OS_NULL || out_cursor == MINI_OS_NULL || out_tracked == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm == MINI_OS_NULL)
     {
         *out_tracked = MINI_OS_FALSE;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_OK;
     }
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_ISR;
     }
     if (thread == MINI_OS_NULL)
@@ -720,18 +721,18 @@ mini_os_err_t mini_os_permission_cursor_get_internal(const mini_os_obj_t* obj, c
         mini_os_err_t err = (perm->owner_thread == MINI_OS_NULL) ? MINI_OS_OK : MINI_OS_ERR_PERM;
 
         *out_tracked = MINI_OS_FALSE;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return err;
     }
     entry = mini_os_permission_find_locked(perm, thread);
     if (entry == MINI_OS_NULL || (entry->perm & required_perm) != required_perm)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_PERM;
     }
     *out_cursor = entry->cursor;
     *out_tracked = MINI_OS_TRUE;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
 }
 
@@ -744,7 +745,7 @@ void mini_os_permission_cursor_set_internal(mini_os_obj_t* obj, const mini_os_th
     if (obj == MINI_OS_NULL || thread == MINI_OS_NULL)
         return;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(obj);
     perm = obj->permission;
     if (perm != MINI_OS_NULL)
     {
@@ -752,7 +753,7 @@ void mini_os_permission_cursor_set_internal(mini_os_obj_t* obj, const mini_os_th
         if (entry != MINI_OS_NULL)
             entry->cursor = cursor;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(obj, irq);
 }
 
 #endif /* MINI_OS_PERMISSION */

@@ -6,9 +6,14 @@
  */
 #include "port.h"
 
+#include "ipi.h"
 #include "minierr.h"
 #include "mini_config.h"
+#if MINI_OS_MPU
+#include "mpu.h"
+#endif
 #include "redef.h"
+#include "schedule.h"
 
 /* Accessed directly from svc_handler in port.S */
 svc_call_back g_svc_cb = NULL;
@@ -27,18 +32,33 @@ void* g_svc_arg = NULL;
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
 #define MINI_OS_CPACR 0xE000ED88U
 #define MINI_OS_CPACR_FPU_MASK (0xFU << 20) /* CP10/CP11 full access */
+#define MINI_OS_FPU_FPCCR 0xE000EF34U
+#define MINI_OS_FPU_FPCCR_ASPEN (1U << 31)
+#define MINI_OS_FPU_FPCCR_LSPEN (1U << 30)
+#define MINI_OS_FPU_FPCCR_LSPACT (1U << 0)
 
-/* Pre-main constructor: enable FPU before any FP instruction or context switch runs. */
-MINI_OS_CONSTRUCTOR(MINI_OS_FPU_ENABLE_CONSTRUCTOR)
-static void mini_os_fpu_enable_ctor(void)
+void mini_os_port_fpu_init(void)
 {
     volatile mini_os_uint32_t* cpacr = (volatile mini_os_uint32_t*)MINI_OS_CPACR;
 
     *cpacr |= MINI_OS_CPACR_FPU_MASK;
-    __asm__ volatile("dsb\n"
-                     "isb" ::
-                         : "memory");
+    mini_os_barrier();
+#if MINI_OS_SMP
+    {
+        volatile mini_os_uint32_t* fpccr = (volatile mini_os_uint32_t*)MINI_OS_FPU_FPCCR;
+
+        /* Disable FPU lazy stacking in SMP so s0-s15 are always materialized on PSP before cross-core migration. */
+        *fpccr = (*fpccr | MINI_OS_FPU_FPCCR_ASPEN) & ~MINI_OS_FPU_FPCCR_LSPEN;
+        mini_os_barrier();
+        if ((*fpccr & MINI_OS_FPU_FPCCR_LSPACT) != 0u)
+            mini_os_fpu_sync();
+    }
+#endif
 }
+
+/* Pre-main constructor: enable FPU before any FP instruction or context switch runs. */
+MINI_OS_CONSTRUCTOR(MINI_OS_FPU_ENABLE_CONSTRUCTOR)
+static void mini_os_fpu_enable_ctor(void) { mini_os_port_fpu_init(); }
 #endif /* MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU */
 
 mini_os_err_t mini_os_cpu_probe(void)
@@ -74,21 +94,31 @@ static void mini_os_cpu_probe_ctor(void)
 }
 
 #if MINI_OS_STACK_OVERFLOW_CHECK
-/* MSP stack `[__mini_os_heap_end, _estack)` grows down; `__mini_os_heap_end` is hit first. */
+/* Core 0 MSP stack `[__mini_os_heap_end, _estack)` grows down; `__mini_os_heap_end` is hit first. */
 extern char __mini_os_heap_end[];
 extern void mini_os_thread_stacks_check(void);
 
+static volatile mini_os_uint32_t* s_msp_sentinels[MINI_OS_CPU_NUM] = {0};
+
+void mini_os_port_msp_sentinel_register(mini_os_uint32_t core_id, volatile mini_os_uint32_t* stack_bottom)
+{
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM || stack_bottom == MINI_OS_NULL)
+        return;
+    *stack_bottom = MINI_OS_STACK_MAGIC;
+    s_msp_sentinels[core_id] = stack_bottom;
+    mini_os_port_smp_cache_sync((const void*)(mini_os_size_t)stack_bottom, sizeof(mini_os_uint32_t), MINI_OS_TRUE);
+}
+
 MINI_OS_CONSTRUCTOR(MINI_OS_STACK_SENTINEL_CONSTRUCTOR)
-static void mini_os_stack_sentinel_ctor(void) { *(volatile mini_os_uint32_t*)(void*)__mini_os_heap_end = MINI_OS_STACK_MAGIC; }
+static void mini_os_stack_sentinel_ctor(void) { mini_os_port_msp_sentinel_register(0u, (volatile mini_os_uint32_t*)(void*)__mini_os_heap_end); }
 
 void mini_os_stack_overflow_check(void)
 {
-    if (*(volatile mini_os_uint32_t*)(void*)__mini_os_heap_end != MINI_OS_STACK_MAGIC)
-    {
-        for (;;)
-        {
-        }
-    }
+    mini_os_uint32_t           core = mini_os_port_core_id();
+    volatile mini_os_uint32_t* sentinel = (core < (mini_os_uint32_t)MINI_OS_CPU_NUM) ? s_msp_sentinels[core] : MINI_OS_NULL;
+
+    if (sentinel != MINI_OS_NULL && *sentinel != MINI_OS_STACK_MAGIC)
+        mini_os_smp_panic_halt();
     mini_os_thread_stacks_check();
 }
 #endif /* MINI_OS_STACK_OVERFLOW_CHECK */
@@ -126,4 +156,37 @@ void mini_os_svc_dispatch(mini_os_uint32_t* frame, svc_call_back cb, void* arg)
 #endif
     if (cb != NULL)
         cb(frame, arg);
+}
+
+MINI_OS_WEAK mini_os_uint32_t mini_os_port_core_id(void)
+{
+    return 0u;
+}
+
+MINI_OS_WEAK void mini_os_port_ipi_trigger(mini_os_uint32_t core_id)
+{
+    if (core_id == mini_os_port_core_id())
+        mini_os_ipi_handler();
+}
+
+void mini_os_port_ipi_yield(mini_os_uint32_t core_id)
+{
+    if (core_id == mini_os_port_core_id())
+    {
+        mini_os_yield_trigger();
+        return;
+    }
+    (void)mini_os_ipi_send(core_id, MINI_OS_IPI_OP_RESCHED);
+}
+
+MINI_OS_WEAK void mini_os_port_secondary_cpu_init(void)
+{
+    if (mini_os_cpu_probe() != MINI_OS_OK)
+        mini_os_smp_panic_halt();
+#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
+    mini_os_port_fpu_init();
+#endif
+#if MINI_OS_MPU
+    (void)mini_os_mpu_init();
+#endif
 }

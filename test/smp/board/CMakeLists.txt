@@ -1,0 +1,26 @@
+set(BOARD_COMPONENT_NAME board_component)
+
+set(BOARD_COMPONENT_INC
+    ${CMAKE_CURRENT_SOURCE_DIR}/inc
+)
+
+set(BOARD_COMPONENT_HEADS
+    ${CMAKE_CURRENT_SOURCE_DIR}/inc/s32k388-board.hh
+)
+
+set(BOARD_COMPONENT_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/s32k388-board.cc
+)
+
+add_library(${BOARD_COMPONENT_NAME} STATIC
+    ${BOARD_COMPONENT_SRC}
+    ${BOARD_COMPONENT_HEADS}
+)
+
+target_include_directories(${BOARD_COMPONENT_NAME} PUBLIC
+    ${BOARD_COMPONENT_INC}
+)
+
+target_link_libraries(${BOARD_COMPONENT_NAME} PRIVATE
+    mini_os_kernel
+)

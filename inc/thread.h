@@ -134,6 +134,11 @@ struct mini_os_thread
     void*                     exit_retval;                        /**< Exit value passed to mini_os_thread_exit() */
     struct mini_os_semaphore* join_wait_sem;                      /**< Semaphore signaling exit to a joiner */
 #endif
+    mini_os_uint32_t       cpu_affinity;                          /**< Bitmask of allowed CPU cores */
+#if MINI_OS_SMP
+    mini_os_uint32_t           last_migrate_tick;             /**< Tick timestamp of last automatic Push/Pull migration */
+    struct mini_os_smp_lock*   wait_lock;                     /**< Static waitlist lock stripe while parked (NULL if unparked) */
+#endif
     /* Byte-sized tail: flags, counters, and short enums. */
     mini_os_bool_t         wait_status;                           /**< MINI_OS_TRUE if woken by event, MINI_OS_FALSE on timeout/cancel */
     mini_os_uint8_t        wait_ref_depth;                        /**< Active entries in wait_refs */
@@ -141,6 +146,11 @@ struct mini_os_thread
     mini_os_uint8_t        priority;                              /**< Effective priority (0 = highest; may be boosted by PI) */
     mini_os_uint8_t        base_priority;                         /**< User-assigned priority before inheritance */
     mini_os_uint8_t        wheel_slot;                            /**< Time-wheel slot while parked; MINI_OS_TICK_WHEEL if unlinked */
+    mini_os_uint8_t        core_id;                               /**< Owning CPU core index (0 .. MINI_OS_CPU_NUM - 1) */
+    mini_os_bool_t         on_cpu;                                /**< MINI_OS_TRUE while executing/context-switching on a core */
+#if MINI_OS_SMP
+    mini_os_bool_t         has_migrated;                          /**< MINI_OS_TRUE once thread has experienced auto migration */
+#endif
 #if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
     mini_os_sched_policy_t sched_policy;                          /**< Scheduling policy (NORMAL / EDF / DEADLINE) */
 #endif
@@ -226,6 +236,18 @@ MINI_OS_STATIC_INLINE mini_os_uint32_t* mini_os_stack_create(mini_os_size_t size
  */
 mini_os_thread_t* mini_os_thread_create(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param);
 
+/**
+ * @brief Create and immediately start a thread bound to @p cpu_mask
+ * @param[in] name       Optional thread name (copied, truncated to MINI_OS_THREADS_NAME_LEN - 1)
+ * @param[in] stack_size Stack size in bytes (aligned up to MINI_OS_STACK_ALIGN_SIZE)
+ * @param[in] priority   Initial priority (0 .. MINI_OS_PRIORITY - 1)
+ * @param[in] entry      Thread entry function
+ * @param[in] param      Argument passed to @p entry
+ * @param[in] cpu_mask   Bitmask of allowed CPU cores (must intersect MINI_OS_CPU_AFFINITY_ALL)
+ * @return Thread handle, or NULL on invalid args / OOM
+ */
+mini_os_thread_t* mini_os_thread_create_affinity(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param, mini_os_uint32_t cpu_mask);
+
 #if MINI_OS_MPU
 /**
  * @brief Create and start an unprivileged (hardware MPU-sandboxed) heap-backed thread
@@ -282,6 +304,20 @@ MINI_OS_NO_RETURN void mini_os_thread_exit(void* retval);
  * @note Call mini_os_thread_delete_static() before reusing stack_buffer or task_buffer.
  */
 mini_os_thread_t* mini_os_thread_create_static(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param, mini_os_uint32_t* stack_buffer, mini_os_thread_t* task_buffer);
+
+/**
+ * @brief Create and immediately start a static thread bound to @p cpu_mask (zero heap allocation)
+ * @param[in] name         Optional thread name (copied, truncated to MINI_OS_THREADS_NAME_LEN - 1)
+ * @param[in] stack_size   Caller buffer size in bytes (rounded down to MINI_OS_STACK_ALIGN_SIZE)
+ * @param[in] priority     Initial priority (0 .. MINI_OS_PRIORITY - 1)
+ * @param[in] entry        Thread entry function
+ * @param[in] param        Argument passed to @p entry
+ * @param[in] stack_buffer Caller-provided stack storage
+ * @param[in] task_buffer  Caller-provided TCB storage
+ * @param[in] cpu_mask     Bitmask of allowed CPU cores (must intersect MINI_OS_CPU_AFFINITY_ALL)
+ * @return @p task_buffer on success, or NULL on invalid args
+ */
+mini_os_thread_t* mini_os_thread_create_affinity_static(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param, mini_os_uint32_t* stack_buffer, mini_os_thread_t* task_buffer, mini_os_uint32_t cpu_mask);
 
 /**
  * @brief Delete a static thread and zero its caller-provided buffers
@@ -461,6 +497,24 @@ mini_os_err_t mini_os_thread_get_user_data(mini_os_thread_t* thread, mini_os_use
  */
 mini_os_err_t mini_os_thread_set_cleanup(mini_os_thread_t* thread, void (*cleanup)(void*), void* arg);
 
+#define MINI_OS_CPU_AFFINITY_ALL ((MINI_OS_CPU_NUM >= 32) ? 0xFFFFFFFFu : ((1u << MINI_OS_CPU_NUM) - 1u))
+
+/**
+ * @brief Set allowed CPU core affinity mask for @p thread
+ * @param[in] thread Target thread
+ * @param[in] cpu_mask Bitmask of allowed cores (must intersect `MINI_OS_CPU_AFFINITY_ALL`)
+ * @return MINI_OS_OK on success, MINI_OS_ERR_INVAL on NULL or empty/invalid mask
+ */
+mini_os_err_t mini_os_thread_set_affinity(mini_os_thread_t* thread, mini_os_uint32_t cpu_mask);
+
+/**
+ * @brief Query allowed CPU core affinity mask of @p thread
+ * @param[in]  thread   Target thread
+ * @param[out] cpu_mask Receives current affinity bitmask
+ * @return MINI_OS_OK on success, MINI_OS_ERR_INVAL on NULL arguments
+ */
+mini_os_err_t mini_os_thread_get_affinity(mini_os_thread_t* thread, mini_os_uint32_t* cpu_mask);
+
 #if MINI_OS_THREAD_DETACH
 /**
  * @brief Mark a thread joinable so idle does not reap its corpse before join/detach
@@ -530,6 +584,21 @@ void mini_os_thread_idle_entry(void* param);
 mini_os_thread_t* mini_os_deadline_thread_create(const char* name, mini_os_uint32_t stack_size, mini_os_tick_t deadline, mini_os_tick_t period, mini_os_tick_t runtime, void (*entry)(void*), void* const parameter);
 
 /**
+ * @brief Create and start a SCHED_DEADLINE thread bound to @p cpu_mask
+ * @param[in] name      Thread name (MINI_OS_NULL for empty)
+ * @param[in] stack_size Stack size in bytes (aligned up to 8-byte boundary)
+ * @param[in] deadline  Relative deadline in ticks (runtime <= deadline <= period)
+ * @param[in] period    Replenishment period in ticks
+ * @param[in] runtime   CPU budget per period in ticks (> 0)
+ * @param[in] entry     Thread entry function
+ * @param[in] parameter Argument passed to entry
+ * @param[in] cpu_mask  Bitmask of allowed CPU cores (must intersect MINI_OS_CPU_AFFINITY_ALL)
+ * @return Thread handle on success, MINI_OS_NULL on invalid params, admission failure, or OOM
+ */
+mini_os_thread_t* mini_os_deadline_thread_create_affinity(const char* name, mini_os_uint32_t stack_size, mini_os_tick_t deadline, mini_os_tick_t period, mini_os_tick_t runtime, void (*entry)(void*), void* const parameter,
+                                                          mini_os_uint32_t cpu_mask);
+
+/**
  * @brief Create and start a SCHED_DEADLINE thread over caller-provided stack and TCB storage
  * @param[in] name Thread name (MINI_OS_NULL for empty)
  * @param[in] stack_size Capacity of stack_buffer in bytes (rounded down to 8-byte alignment)
@@ -546,6 +615,23 @@ mini_os_thread_t* mini_os_deadline_thread_create(const char* name, mini_os_uint3
  */
 mini_os_thread_t* mini_os_deadline_thread_create_static(const char* name, mini_os_uint32_t stack_size, mini_os_tick_t deadline, mini_os_tick_t period, mini_os_tick_t runtime, void (*entry)(void*), void* const parameter,
                                                         mini_os_uint32_t* stack_buffer, mini_os_thread_t* task_buffer);
+
+/**
+ * @brief Create and start a static SCHED_DEADLINE thread bound to @p cpu_mask (zero heap allocation)
+ * @param[in] name         Thread name (MINI_OS_NULL for empty)
+ * @param[in] stack_size   Capacity of stack_buffer in bytes (rounded down to 8-byte alignment)
+ * @param[in] deadline     Relative deadline in ticks (runtime <= deadline <= period)
+ * @param[in] period       Replenishment period in ticks
+ * @param[in] runtime      CPU budget per period in ticks (> 0)
+ * @param[in] entry        Thread entry function
+ * @param[in] parameter    Argument passed to entry
+ * @param[in] stack_buffer 8-byte-aligned stack buffer
+ * @param[in] task_buffer  Caller-owned TCB storage
+ * @param[in] cpu_mask     Bitmask of allowed CPU cores (must intersect MINI_OS_CPU_AFFINITY_ALL)
+ * @return @p task_buffer on success, MINI_OS_NULL on invalid params or admission failure
+ */
+mini_os_thread_t* mini_os_deadline_thread_create_affinity_static(const char* name, mini_os_uint32_t stack_size, mini_os_tick_t deadline, mini_os_tick_t period, mini_os_tick_t runtime, void (*entry)(void*), void* const parameter,
+                                                                 mini_os_uint32_t* stack_buffer, mini_os_thread_t* task_buffer, mini_os_uint32_t cpu_mask);
 
 /**
  * @brief Renegotiate CBS runtime and/or period of a non-contending DL thread

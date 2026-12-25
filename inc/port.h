@@ -39,6 +39,12 @@ void mini_os_yield_trigger(void);
 /** @brief Full data and instruction synchronization barrier (`dsb` + `isb`). */
 void mini_os_barrier(void);
 
+/** @brief Enter low-power wait-for-event (`wfe`). */
+void mini_os_wfe(void);
+
+/** @brief Broadcast wakeup event (`sev`) to cores waiting in WFE. */
+void mini_os_sev(void);
+
 /** @brief Enter low-power wait-for-interrupt (`wfi`). */
 void mini_os_wfi(void);
 
@@ -59,6 +65,31 @@ void mini_os_set_control(mini_os_uint32_t control);
 
 /** @brief Return MINI_OS_TRUE when executing inside an active Cortex-M exception/ISR (`IPSR != 0`). */
 mini_os_bool_t mini_os_port_in_isr(void);
+
+/** @brief Return the current hardware core index (`0 .. MINI_OS_CPU_NUM - 1`). */
+mini_os_uint32_t mini_os_port_core_id(void);
+
+/** @brief Hardware doorbell: assert an inter-processor interrupt (IPI) on @p core_id. */
+void mini_os_port_ipi_trigger(mini_os_uint32_t core_id);
+
+/** @brief Send an inter-processor interrupt (IPI) requesting @p core_id to yield/reschedule. */
+void mini_os_port_ipi_yield(mini_os_uint32_t core_id);
+
+/** @brief Initialize private CPU hardware (FPU, MPU, etc.) on a secondary SMP core before starting scheduling. */
+void mini_os_port_secondary_cpu_init(void);
+
+#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
+/** @brief Enable local core FPU CPACR access and configure SMP-safe stacking in FPCCR. */
+void mini_os_port_fpu_init(void);
+
+/** @brief Flush any active lazy FP stacking state on the local core (`vmrs fpscr` + barrier). */
+void mini_os_fpu_sync(void);
+#endif
+
+#if MINI_OS_STACK_OVERFLOW_CHECK
+/** @brief Register @p stack_bottom as the MSP overflow sentinel for @p core_id and write the magic word. */
+void mini_os_port_msp_sentinel_register(mini_os_uint32_t core_id, volatile mini_os_uint32_t* stack_bottom);
+#endif
 
 #if MINI_OS_MPU
 /** @brief Execute `svc #MINI_OS_SVC_RAISE_PRIVILEGE` from `.mini_os_syscalls` (implemented in port.S). */
@@ -103,6 +134,37 @@ void mini_os_icache_invalidate_by_addr(void* addr, mini_os_uint32_t size);
  */
 mini_os_err_t mini_os_dcache_ops(void* addr, mini_os_uint32_t size, mini_os_uint32_t ops);
 #endif /* MINI_OS_ARCH == MINI_OS_ARCH_M7 */
+
+/**
+ * @brief Clean or invalidate shared D-cache lines across non-coherent SMP Cortex-M7 cores.
+ * @note Zero-cost no-op when `!MINI_OS_SMP`, non-M7, or `MINI_OS_SMP_CACHE_COHERENT == 1`.
+ */
+MINI_OS_STATIC_INLINE void mini_os_port_smp_cache_sync(const void* addr, mini_os_size_t size, mini_os_bool_t clean)
+{
+#if MINI_OS_SMP && (MINI_OS_ARCH == MINI_OS_ARCH_M7) && !MINI_OS_SMP_CACHE_COHERENT
+    if (addr != MINI_OS_NULL && size > 0u)
+    {
+        mini_os_uint32_t op = (clean != MINI_OS_FALSE) ? MINI_OS_CACHE_FLUSH : MINI_OS_CACHE_INVALIDATE;
+        (void)mini_os_dcache_ops((void*)(mini_os_size_t)addr, (mini_os_uint32_t)size, op);
+    }
+#else
+    (void)addr;
+    (void)size;
+    (void)clean;
+#endif
+}
+
+/** @brief Clean and invalidate dirty D-cache lines before transferring ownership to another core. */
+MINI_OS_STATIC_INLINE void mini_os_port_smp_cache_evict(const void* addr, mini_os_size_t size)
+{
+#if MINI_OS_SMP && (MINI_OS_ARCH == MINI_OS_ARCH_M7) && !MINI_OS_SMP_CACHE_COHERENT
+    if (addr != MINI_OS_NULL && size > 0u)
+        (void)mini_os_dcache_ops((void*)(mini_os_size_t)addr, (mini_os_uint32_t)size, MINI_OS_CACHE_FLUSH | MINI_OS_CACHE_INVALIDATE);
+#else
+    (void)addr;
+    (void)size;
+#endif
+}
 
 #if MINI_OS_PERMISSION
 #if MINI_OS_MPU

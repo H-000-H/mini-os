@@ -4,6 +4,7 @@
  * @brief One-to-many publish-subscribe state mailbox implementation.
  * @copyright SPDX-License-Identifier: Apache-2.0
  */
+#include "critical_internal.h"
 #include "minierr.h"
 #include <memory.h>
 #include <mini_config.h>
@@ -36,15 +37,15 @@ static mini_os_err_t mini_os_topic_lock_enter(mini_os_topic_t* topic, mini_os_ti
         return MINI_OS_OK; /* Pre-scheduler boot initialization runs single-threaded */
 
     aux = (mini_os_obj_is_heap_owned(&topic->obj) != MINI_OS_FALSE) ? topic->data_base : MINI_OS_NULL;
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&topic->obj);
     mini_os_sync_wait_ref_push_ex(current, &topic->obj, topic, aux, sizeof(mini_os_topic_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&topic->obj, irq);
 
     err = mini_os_mutex_lock(&topic->lock, timeout_tick);
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&topic->obj);
     *out_ref_held = mini_os_sync_wait_ref_pop(current);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&topic->obj, irq);
     return err;
 }
 
@@ -196,22 +197,20 @@ static mini_os_err_t mini_os_topic_delete_common(mini_os_topic_t* topic, mini_os
     if (perm_err != MINI_OS_OK)
         return perm_err;
 
-    irq = mini_os_irq_save();
-    if (mini_os_obj_user_count(&topic->obj) > 1u)
+    irq = mini_os_wait_lock_enter(&topic->obj);
+    if (mini_os_obj_user_count(&topic->obj) > 1u && mini_os_obj_is_kill_enabled(&topic->obj) == MINI_OS_FALSE)
     {
-        if (mini_os_obj_is_kill_enabled(&topic->obj) == MINI_OS_FALSE)
-        {
-            mini_os_irq_restore(irq);
-            return MINI_OS_ERR_REJECT;
-        }
-        killed = mini_os_topic_kill_waiters(topic, is_static);
+        mini_os_wait_lock_exit(&topic->obj, irq);
+        return MINI_OS_ERR_REJECT;
     }
-    mini_os_irq_restore(irq);
-
     if (mini_os_obj_is_kill_enabled(&topic->obj) != MINI_OS_FALSE)
+    {
+        if (mini_os_obj_user_count(&topic->obj) > 1u)
+            killed = mini_os_topic_kill_waiters(topic, is_static);
+        mini_os_wait_lock_exit(&topic->obj, irq);
         (void)mini_os_mutex_delete_static(&topic->lock);
-
-    irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&topic->obj);
+    }
     if (mini_os_obj_user_count(&topic->obj) == 1u && is_static == MINI_OS_FALSE && topic->data_base != MINI_OS_NULL)
     {
         void* data_base = topic->data_base;
@@ -220,7 +219,7 @@ static mini_os_err_t mini_os_topic_delete_common(mini_os_topic_t* topic, mini_os
         (void)mini_os_free(data_base);
     }
     (void)mini_os_obj_request_destroy(&topic->obj, topic, sizeof(mini_os_topic_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&topic->obj, irq);
 
     if (killed != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -286,19 +285,19 @@ mini_os_err_t mini_os_topic_publish(mini_os_topic_t* topic, const void* data)
         err = mini_os_topic_sign_locked(topic);
         if (err == MINI_OS_OK)
         {
-            irq = mini_os_irq_save();
+            irq = mini_os_wait_lock_enter(&topic->obj);
             topic->seq = mini_os_topic_next_seq(topic->seq);
             topic->has_data = MINI_OS_TRUE;
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&topic->obj, irq);
         }
     }
     mini_os_topic_lock_leave(topic);
 
     if (err == MINI_OS_OK)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&topic->obj);
         woken = mini_os_sync_wake_all(&topic->wait_list, MINI_OS_SYNC_WAKE_OK);
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&topic->obj, irq);
     }
 
     if (ref_held != MINI_OS_FALSE)
@@ -310,8 +309,11 @@ mini_os_err_t mini_os_topic_publish(mini_os_topic_t* topic, const void* data)
 
 mini_os_err_t mini_os_topic_publish_isr(mini_os_topic_t* topic, const void* data)
 {
-    mini_os_err_t err;
-    mini_os_irq_t irq;
+    mini_os_err_t  err;
+    mini_os_irq_t  mutex_irq;
+    mini_os_irq_t  sem_irq;
+    mini_os_irq_t  irq;
+    mini_os_bool_t lock_busy;
 
     if (topic == MINI_OS_NULL || data == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
@@ -325,14 +327,22 @@ mini_os_err_t mini_os_topic_publish_isr(mini_os_topic_t* topic, const void* data
     if (err != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    mutex_irq = mini_os_mutex_lock_enter();
+    sem_irq = mini_os_wait_lock_enter(&topic->lock.semaphore.obj);
+    lock_busy = (mini_os_bool_t)(topic->lock.owner != MINI_OS_NULL || topic->lock.semaphore.count == 0u);
+    mini_os_wait_lock_exit(&topic->lock.semaphore.obj, sem_irq);
+
+    if (lock_busy != MINI_OS_FALSE)
+    {
+        mini_os_mutex_lock_exit(mutex_irq);
+        mini_os_topic_release(topic);
+        return MINI_OS_ERR_BUSY;
+    }
+
+    irq = mini_os_wait_lock_enter(&topic->obj);
     if (topic->corrupted != MINI_OS_FALSE)
     {
         err = MINI_OS_ERR_CORRUPT;
-    }
-    else if (topic->lock.owner != MINI_OS_NULL || topic->lock.semaphore.count == 0u)
-    {
-        err = MINI_OS_ERR_BUSY;
     }
     else
     {
@@ -342,7 +352,8 @@ mini_os_err_t mini_os_topic_publish_isr(mini_os_topic_t* topic, const void* data
         (void)mini_os_sync_wake_all(&topic->wait_list, MINI_OS_SYNC_WAKE_OK);
         err = MINI_OS_OK;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&topic->obj, irq);
+    mini_os_mutex_lock_exit(mutex_irq);
 
     mini_os_topic_release(topic);
     return err;
@@ -461,17 +472,17 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
             break;
         }
 
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&topic->obj);
         if (mini_os_obj_is_destroyed(&topic->obj) != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&topic->obj, irq);
             err = MINI_OS_ERR_DEAD;
             break;
         }
-        /* Re-test under IRQ lock so a publish between unlock and irq_save is never missed. */
+        /* Re-test under wait_lock so a publish between unlock and lock acquire is never missed. */
         if (topic->seq != seen_seq || topic->has_data != seen_has_data || topic->corrupted != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&topic->obj, irq);
             continue;
         }
         {
@@ -484,7 +495,7 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
 
                 if (remain == 0u)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&topic->obj, irq);
                     err = MINI_OS_ERR_TIMEOUT;
                     break;
                 }
@@ -600,7 +611,7 @@ mini_os_err_t mini_os_topic_recover(mini_os_topic_t* topic, const void* clean_da
     err = mini_os_topic_sign_locked(topic);
     if (err == MINI_OS_OK)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&topic->obj);
         topic->corrupted = MINI_OS_FALSE;
         if (clean_data != MINI_OS_NULL)
         {
@@ -611,15 +622,15 @@ mini_os_err_t mini_os_topic_recover(mini_os_topic_t* topic, const void* clean_da
         {
             topic->has_data = MINI_OS_FALSE;
         }
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&topic->obj, irq);
     }
     mini_os_topic_lock_leave(topic);
 
     if (err == MINI_OS_OK && clean_data != MINI_OS_NULL)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&topic->obj);
         woken = mini_os_sync_wake_all(&topic->wait_list, MINI_OS_SYNC_WAKE_OK);
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&topic->obj, irq);
     }
 
     if (ref_held != MINI_OS_FALSE)
@@ -640,9 +651,9 @@ mini_os_err_t mini_os_topic_get_seq(const mini_os_topic_t* topic, mini_os_uint32
     if (err != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&topic->obj);
     *out_seq = topic->seq;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&topic->obj, irq);
     return MINI_OS_OK;
 }
 

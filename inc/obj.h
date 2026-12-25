@@ -78,24 +78,6 @@ MINI_OS_STATIC_INLINE mini_os_err_t mini_os_obj_kill_error(const mini_os_obj_t* 
 /** Current reference count (must be read with IRQs masked). */
 MINI_OS_STATIC_INLINE mini_os_uint8_t mini_os_obj_user_count(const mini_os_obj_t* obj) { return obj->obj_ref; }
 
-/** Allow destroy to wake parked waiters with MINI_OS_ERR_DEAD. */
-MINI_OS_STATIC_INLINE void mini_os_obj_enable_kill(mini_os_obj_t* obj)
-{
-    mini_os_irq_t irq = mini_os_irq_save();
-
-    obj->obj_flags |= (mini_os_uint8_t)MINI_OS_OBJ_FLAG_KILL;
-    mini_os_irq_restore(irq);
-}
-
-/** Allow destroy to wake parked waiters with MINI_OS_ERR_TIMEOUT. */
-MINI_OS_STATIC_INLINE void mini_os_obj_enable_kill_reports_timeout(mini_os_obj_t* obj)
-{
-    mini_os_irq_t irq = mini_os_irq_save();
-
-    obj->obj_flags |= (mini_os_uint8_t)(MINI_OS_OBJ_FLAG_KILL | MINI_OS_OBJ_FLAG_TIMEOUT);
-    mini_os_irq_restore(irq);
-}
-
 /** Reclaim descriptor storage (caller must hold IRQ lock; zeroes static storage). */
 MINI_OS_STATIC_INLINE void mini_os_obj_free_storage_ex(mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size)
 {
@@ -118,61 +100,6 @@ MINI_OS_STATIC_INLINE void mini_os_obj_free_storage_ex(mini_os_obj_t* obj, void*
 MINI_OS_STATIC_INLINE void mini_os_obj_free_storage(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
 {
     mini_os_obj_free_storage_ex(obj, storage, MINI_OS_NULL, size);
-}
-
-/** Acquire an in-flight reference; returns MINI_OS_ERR_REJECT once destroy is requested. */
-MINI_OS_STATIC_INLINE mini_os_err_t mini_os_obj_acquire(mini_os_obj_t* obj)
-{
-    mini_os_irq_t irq = mini_os_irq_save();
-    mini_os_err_t err = MINI_OS_OK;
-
-    if (mini_os_obj_is_destroyed(obj) != MINI_OS_FALSE)
-        err = MINI_OS_ERR_REJECT;
-    else
-        obj->obj_ref = (mini_os_uint8_t)(obj->obj_ref + 1u);
-    mini_os_irq_restore(irq);
-    return err;
-}
-
-/** Drop an in-flight reference and reclaim storage (plus optional heap aux buffer) if destroy is pending and ref hits 0. */
-MINI_OS_STATIC_INLINE void mini_os_obj_release_ex(mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size)
-{
-    mini_os_irq_t  irq = mini_os_irq_save();
-    mini_os_bool_t reclaim = MINI_OS_FALSE;
-
-    if (obj->obj_ref > 0u)
-        obj->obj_ref = (mini_os_uint8_t)(obj->obj_ref - 1u);
-    if (obj->obj_ref == 0u && mini_os_obj_is_destroyed(obj) != MINI_OS_FALSE)
-        reclaim = MINI_OS_TRUE;
-    if (reclaim != MINI_OS_FALSE)
-        mini_os_obj_free_storage_ex(obj, storage, aux_free, size);
-    mini_os_irq_restore(irq);
-}
-
-MINI_OS_STATIC_INLINE void mini_os_obj_release(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
-{
-    mini_os_obj_release_ex(obj, storage, MINI_OS_NULL, size);
-}
-
-/**
- * @brief Mark object destroyed and drop the creator reference.
- * @return MINI_OS_OK if reclaimed immediately; MINI_OS_ERR_REJECT if in-flight
- *         users remain (the last mini_os_obj_release() will reclaim storage).
- */
-MINI_OS_STATIC_INLINE mini_os_err_t mini_os_obj_request_destroy(mini_os_obj_t* obj, void* storage, mini_os_size_t size)
-{
-    mini_os_irq_t irq = mini_os_irq_save();
-    mini_os_err_t err = MINI_OS_OK;
-
-    obj->obj_flags |= (mini_os_uint8_t)MINI_OS_OBJ_FLAG_DESTROY;
-    if (obj->obj_ref > 0u)
-        obj->obj_ref = (mini_os_uint8_t)(obj->obj_ref - 1u);
-    if (obj->obj_ref > 0u)
-        err = MINI_OS_ERR_REJECT;
-    else
-        mini_os_obj_free_storage(obj, storage, size);
-    mini_os_irq_restore(irq);
-    return err;
 }
 
 #if defined(__cplusplus)

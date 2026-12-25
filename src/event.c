@@ -4,6 +4,7 @@
  * @brief Bitmap event object implementation
  * @copyright SPDX-License-Identifier: Apache-2.0
  */
+#include "critical_internal.h"
 #include "minierr.h"
 #include <event.h>
 #include <list.h>
@@ -107,19 +108,19 @@ static mini_os_err_t mini_os_event_delete_common(mini_os_event_t* event, mini_os
     }
 #endif
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&event->obj);
     if (mini_os_obj_user_count(&event->obj) > 1u)
     {
         if (mini_os_obj_is_kill_enabled(&event->obj) == MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&event->obj, irq);
             return MINI_OS_ERR_REJECT;
         }
         killed = mini_os_event_kill_waiters(event, is_static);
     }
     event->registered_bits = 0u;
     (void)mini_os_obj_request_destroy(&event->obj, event, sizeof(mini_os_event_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&event->obj, irq);
 
     if (killed != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -185,13 +186,13 @@ static mini_os_bool_t mini_os_event_apply(mini_os_event_t* event, mini_os_uint32
     mini_os_irq_t  irq;
     mini_os_bool_t woken;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&event->obj);
     if (event->type == (mini_os_uint8_t)MINI_OS_EVENT_WHOLE_TYPE)
         event->event = bits;
     else
         event->event |= bits;
     woken = mini_os_event_wake_satisfied(event);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&event->obj, irq);
     return woken;
 }
 
@@ -260,9 +261,9 @@ mini_os_err_t mini_os_event_get(mini_os_event_t* event, mini_os_uint32_t* bits)
     if (err != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&event->obj);
     *bits = event->event;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&event->obj, irq);
     mini_os_obj_release(&event->obj, event, sizeof(mini_os_event_t));
     return MINI_OS_OK;
 }
@@ -283,9 +284,9 @@ mini_os_err_t mini_os_event_clear(mini_os_event_t* event, mini_os_uint32_t bits)
     if (err != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&event->obj);
     event->event &= ~bits;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&event->obj, irq);
     mini_os_obj_release(&event->obj, event, sizeof(mini_os_event_t));
     return MINI_OS_OK;
 }
@@ -306,9 +307,9 @@ mini_os_err_t mini_os_event_set_auto_clear(mini_os_event_t* event, mini_os_bool_
     if (err != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&event->obj);
     event->is_auto_clear = is_auto_clear;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&event->obj, irq);
     mini_os_obj_release(&event->obj, event, sizeof(mini_os_event_t));
     return MINI_OS_OK;
 }
@@ -346,7 +347,7 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
 
     for (;;)
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_wait_lock_enter(&event->obj);
 
         if (mini_os_event_satisfied(event, mask) != MINI_OS_FALSE)
         {
@@ -357,25 +358,25 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
             *out_bits = ready;
             if (event->is_auto_clear != MINI_OS_FALSE)
                 event->event &= ~ready;
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&event->obj, irq);
             err = MINI_OS_OK;
             break;
         }
         if (mini_os_obj_is_destroyed(&event->obj) != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&event->obj, irq);
             err = MINI_OS_ERR_DEAD;
             break;
         }
         if (timeout_tick == 0)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&event->obj, irq);
             err = MINI_OS_ERR_AGAIN;
             break;
         }
         if (self == MINI_OS_NULL)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&event->obj, irq);
             err = MINI_OS_ERR_INVAL;
             break;
         }
@@ -394,7 +395,7 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
 
                 if (remain == 0u)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&event->obj, irq);
                     err = MINI_OS_ERR_TIMEOUT;
                     break;
                 }
@@ -421,12 +422,12 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
     }
     if (parked != MINI_OS_FALSE)
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_wait_lock_enter(&event->obj);
 
         self->wait_mask = 0u;
         if (err != MINI_OS_ERR_DEAD && mini_os_obj_is_destroyed(&event->obj) == MINI_OS_FALSE)
             mini_os_event_rebuild_registered(event);
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&event->obj, irq);
     }
     mini_os_obj_release(&event->obj, event, sizeof(mini_os_event_t));
     return err;

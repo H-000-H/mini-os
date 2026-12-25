@@ -80,7 +80,7 @@ static void test_delays_and_tick_wrap(void)
 }
 
 /* --- Same-priority EDF ordering --- */
-static char         s_edf_order[4];
+static char         s_edf_order[8];
 static volatile int s_edf_idx;
 
 static void edf_peer(void* p)
@@ -90,20 +90,24 @@ static void edf_peer(void* p)
 
 static void test_same_priority_edf(void)
 {
-    mini_os_thread_t *normal, *late_edf, *early_edf;
+    mini_os_thread_t *normal, *late_edf, *early_edf, *mid_edf, *tail_edf;
 
     s_edf_idx = 0;
-    /* Runner is priority 4; create three suspended/ready peers at priority 6 so none runs yet */
+    /* Runner is priority 4; create five peers at priority 6 so none runs yet */
     normal = mini_os_thread_create("en", 512U, 6U, edf_peer, (void*)(intptr_t)'N');
     late_edf = mini_os_thread_create("el", 512U, 6U, edf_peer, (void*)(intptr_t)'L');
     early_edf = mini_os_thread_create("ee", 512U, 6U, edf_peer, (void*)(intptr_t)'E');
+    mid_edf = mini_os_thread_create("em", 512U, 6U, edf_peer, (void*)(intptr_t)'M');
+    tail_edf = mini_os_thread_create("ex", 512U, 6U, edf_peer, (void*)(intptr_t)'X');
     CHECK("set_deadline orders EDF ahead of NORMAL",
           normal != NULL &&
               mini_os_thread_set_deadline(late_edf, 100U) == MINI_OS_OK &&
-              mini_os_thread_set_deadline(early_edf, 20U) == MINI_OS_OK);
+              mini_os_thread_set_deadline(early_edf, 20U) == MINI_OS_OK &&
+              mini_os_thread_set_deadline(mid_edf, 50U) == MINI_OS_OK &&
+              mini_os_thread_set_deadline(tail_edf, 200U) == MINI_OS_OK);
     (void)mini_os_thread_delay_ms(5U);
     s_edf_order[s_edf_idx] = '\0';
-    CHECK("EDF earliest runs first, then later EDF, then NORMAL", strcmp(s_edf_order, "ELN") == 0);
+    CHECK("EDF earliest runs first, then later EDF, then NORMAL", strcmp(s_edf_order, "EMLXN") == 0);
 }
 
 /* --- Global SCHED_DEADLINE (CBS throttle, miss & finish accounting, hooks, static zero-heap, bandwidth) --- */

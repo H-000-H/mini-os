@@ -345,13 +345,46 @@
 #define MINI_OS_CPU_CLOCK_HZ 72000000u
 #endif
 
-/* Round-robin time slicing among equal-priority threads. */
+/* SMP multi-core support (0 = single-core, 1 = SMP spinlock critical section + per-core hooks). */
+#ifdef CONFIG_MINI_OS_SMP
+#define MINI_OS_SMP CONFIG_MINI_OS_SMP
+#elif defined(MINI_OS_SMP)
+/* external override */
+#else
+#define MINI_OS_SMP 0
+#endif
+
+#ifdef CONFIG_MINI_OS_CPU_NUM
+#define MINI_OS_CPU_NUM CONFIG_MINI_OS_CPU_NUM
+#elif defined(MINI_OS_CPU_NUM)
+/* external override */
+#elif MINI_OS_SMP
+#define MINI_OS_CPU_NUM 2
+#else
+#define MINI_OS_CPU_NUM 1
+#endif
+
+/* Round-robin time slicing among equal-priority NORMAL threads (enabled by default on SMP). */
 #ifdef CONFIG_MINI_OS_TIME_SLICE
 #define MINI_OS_TIME_SLICE CONFIG_MINI_OS_TIME_SLICE
 #elif defined(MINI_OS_TIME_SLICE)
 /* external override */
+#elif MINI_OS_SMP
+#define MINI_OS_TIME_SLICE 1
 #else
 #define MINI_OS_TIME_SLICE 0
+#endif
+
+/* Uniform default per-thread quantum in ticks (0 = FIFO/no rotation unless set per thread).
+ * Defaults to 5 ticks across all non-idle priorities when MINI_OS_SMP == 1. */
+#ifdef CONFIG_MINI_OS_DEFAULT_TIME_SLICE
+#define MINI_OS_DEFAULT_TIME_SLICE CONFIG_MINI_OS_DEFAULT_TIME_SLICE
+#elif defined(MINI_OS_DEFAULT_TIME_SLICE)
+/* external override */
+#elif MINI_OS_SMP
+#define MINI_OS_DEFAULT_TIME_SLICE 5u
+#else
+#define MINI_OS_DEFAULT_TIME_SLICE 0
 #endif
 
 /* Object lookup registries by name (threads, semaphores, mutexes). */
@@ -381,38 +414,90 @@
 #define MINI_OS_MUTEX_PI_CHAIN_MAX 8u
 #endif
 
-/* Header-only spinlock (when 0, inc/spinlock.h compiles to nothing). */
-#ifdef CONFIG_MINI_OS_SPINLOCK
-#define MINI_OS_SPINLOCK CONFIG_MINI_OS_SPINLOCK
-#elif defined(MINI_OS_SPINLOCK)
+/* Ticks after an automatic Push/Pull migration during which auto re-migration is blocked (0 = off). */
+#ifdef CONFIG_MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS
+#define MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS CONFIG_MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS
+#elif defined(MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS)
 /* external override */
 #else
-#define MINI_OS_SPINLOCK 0
+#define MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS 2u
 #endif
 
-#ifdef CONFIG_MINI_OS_SPINLOCK_ATOMIC
-#define MINI_OS_SPINLOCK_ATOMIC CONFIG_MINI_OS_SPINLOCK_ATOMIC
-#elif defined(MINI_OS_SPINLOCK_ATOMIC)
+/* Minimum admitted DL bandwidth (%) on a core before SCHED_DEADLINE auto-migration is allowed (100 = disable). */
+#ifdef CONFIG_MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT
+#define MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT CONFIG_MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT
+#elif defined(MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT)
 /* external override */
 #else
-#define MINI_OS_SPINLOCK_ATOMIC 0
+#define MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT 50u
 #endif
 
-#ifdef CONFIG_MINI_OS_SPINLOCK_NUM
-#define MINI_OS_SPINLOCK_NUM CONFIG_MINI_OS_SPINLOCK_NUM
-#elif defined(MINI_OS_SPINLOCK_NUM)
+/* Initialize per-core SysTick on secondary cores during mini_os_schedule_start_secondary() (1 = local SysTick, 0 = primary IPI tick). */
+#ifdef CONFIG_MINI_OS_SMP_PER_CORE_SYSTICK
+#define MINI_OS_SMP_PER_CORE_SYSTICK CONFIG_MINI_OS_SMP_PER_CORE_SYSTICK
+#elif defined(MINI_OS_SMP_PER_CORE_SYSTICK)
 /* external override */
 #else
-#define MINI_OS_SPINLOCK_NUM 256
+#define MINI_OS_SMP_PER_CORE_SYSTICK 1
 #endif
 
-/* Bounded pause+poll loop (MINI_OS_SPINLOCK_NUM iterations) before yielding in atomic spinlocks. */
-#ifdef CONFIG_MINI_OS_SPINLOCK_YIELD
-#define MINI_OS_SPINLOCK_YIELD CONFIG_MINI_OS_SPINLOCK_YIELD
-#elif defined(MINI_OS_SPINLOCK_YIELD)
+/* Hardware D-cache coherency across SMP cores (1 = coherent or non-M7, 0 = explicit M7 D-cache clean/invalidate on cross-core handoff). */
+#ifdef CONFIG_MINI_OS_SMP_CACHE_COHERENT
+#define MINI_OS_SMP_CACHE_COHERENT CONFIG_MINI_OS_SMP_CACHE_COHERENT
+#elif defined(MINI_OS_SMP_CACHE_COHERENT)
 /* external override */
 #else
-#define MINI_OS_SPINLOCK_YIELD 0
+#define MINI_OS_SMP_CACHE_COHERENT 1
+#endif
+
+/* Power-of-2 static spinlock stripe count for sync object waitlists / ACLs in SMP mode. */
+#ifdef CONFIG_MINI_OS_WAIT_LOCK_BUCKETS
+#define MINI_OS_WAIT_LOCK_BUCKETS CONFIG_MINI_OS_WAIT_LOCK_BUCKETS
+#elif defined(MINI_OS_WAIT_LOCK_BUCKETS)
+/* external override */
+#else
+#define MINI_OS_WAIT_LOCK_BUCKETS 16u
+#endif
+
+/* Per-core lock-free MPSC interrupt bottom-half workqueue (0 = disabled, 1 = enabled). */
+#if defined(CONFIG_MINI_OS_WORKQUEUE)
+#define MINI_OS_WORKQUEUE CONFIG_MINI_OS_WORKQUEUE
+#elif defined(CONFIG_OS_MINI_OS) && defined(CONFIG_BH_WORK_QUEUE)
+#define MINI_OS_WORKQUEUE CONFIG_BH_WORK_QUEUE
+#elif defined(MINI_OS_WORKQUEUE)
+/* external override */
+#else
+#define MINI_OS_WORKQUEUE 0
+#endif
+
+#if defined(CONFIG_MINI_OS_WORKQUEUE_PRIO_LEVELS)
+#define MINI_OS_WORKQUEUE_PRIO_LEVELS CONFIG_MINI_OS_WORKQUEUE_PRIO_LEVELS
+#elif defined(CONFIG_BH_WORK_QUEUE_PRIO_LEVELS)
+#define MINI_OS_WORKQUEUE_PRIO_LEVELS CONFIG_BH_WORK_QUEUE_PRIO_LEVELS
+#elif defined(MINI_OS_WORKQUEUE_PRIO_LEVELS)
+/* external override */
+#else
+#define MINI_OS_WORKQUEUE_PRIO_LEVELS 8u
+#endif
+
+#if defined(CONFIG_MINI_OS_WORKQUEUE_TASK_STACK_SIZE)
+#define MINI_OS_WORKQUEUE_TASK_STACK_SIZE CONFIG_MINI_OS_WORKQUEUE_TASK_STACK_SIZE
+#elif defined(CONFIG_BH_WORK_QUEUE_TASK_STACK_SIZE)
+#define MINI_OS_WORKQUEUE_TASK_STACK_SIZE CONFIG_BH_WORK_QUEUE_TASK_STACK_SIZE
+#elif defined(MINI_OS_WORKQUEUE_TASK_STACK_SIZE)
+/* external override */
+#else
+#define MINI_OS_WORKQUEUE_TASK_STACK_SIZE 2048u
+#endif
+
+#if defined(CONFIG_MINI_OS_WORKQUEUE_TASK_PRIORITY)
+#define MINI_OS_WORKQUEUE_TASK_PRIORITY CONFIG_MINI_OS_WORKQUEUE_TASK_PRIORITY
+#elif defined(CONFIG_BH_WORK_QUEUE_TASK_PRIO)
+#define MINI_OS_WORKQUEUE_TASK_PRIORITY CONFIG_BH_WORK_QUEUE_TASK_PRIO
+#elif defined(MINI_OS_WORKQUEUE_TASK_PRIORITY)
+/* external override */
+#else
+#define MINI_OS_WORKQUEUE_TASK_PRIORITY 1u
 #endif
 
 /* Same-priority earliest-deadline-first ordering. */

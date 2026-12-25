@@ -1,0 +1,22 @@
+using sysbus
+
+$name?="S32K388-SMP"
+$repl?=@test/smp/board/renode/s32k388-smp.repl
+$elf?=@test/smp/build/app/mini_os_smp_renode
+$uart_log?=@/tmp/s32k388_smp_uart.log
+
+mach create $name
+machine LoadPlatformDescription $repl
+
+emulation SetGlobalQuantum "0.00002"
+emulation SetGlobalSerialExecution true
+
+logLevel 3
+lpuart2 CreateFileBackend $uart_log true
+
+sysbus LoadELF $elf
+sysbus.cpu0 VectorTableOffset 0x00400000
+
+sysbus AddWatchpointHook 0x30FFFFFC DoubleWord Write "monitor.Parse('quit')"
+
+start

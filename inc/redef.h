@@ -146,8 +146,6 @@ void          mini_os_irq_enable(void);
 mini_os_irq_t mini_os_irq_save(void);                       /**< save state and mask (nestable) */
 void          mini_os_irq_restore(mini_os_irq_t irq_level); /**< restore saved state */
 
-#include <critical.h>
-
 /* Atomic types and operations */
 #if defined(__clang__) || defined(__GNUC__)
 typedef mini_os_int8_t  mini_os_atomic_int8_t;
@@ -164,15 +162,92 @@ typedef mini_os_uint32_t mini_os_atomic_uint32_t;
 #define MINI_OS_RELEASE __ATOMIC_RELEASE
 #define MINI_OS_ACQ_REL __ATOMIC_ACQ_REL
 #define MINI_OS_SEQ_CST __ATOMIC_SEQ_CST
+#if defined(__ARM_ARCH_6M__) && !MINI_OS_SMP
+/* Single-core Cortex-M0/M0+ lacks LDREX/STREX: emulate CAS/EXCHANGE/FETCH_OP via IRQ mask. */
+#define MINI_OS_ATOMIC_STORE(ptr, value, mem) __atomic_store_n((ptr), (value), (mem))
+#define MINI_OS_ATOMIC_LOAD(ptr, mem) __atomic_load_n((ptr), (mem))
+#define MINI_OS_ATOMIC_ADD_FETCH(ptr, value, mem)                                                                                                                                                                                                          \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _new = (MINI_OS_TYPEOF(*(ptr)))(*(ptr) + (value));                                                                                                                                                                          \
+        *(ptr) = _new;                                                                                                                                                                                                                                     \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _new;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_SUB_FETCH(ptr, value, mem)                                                                                                                                                                                                          \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _new = (MINI_OS_TYPEOF(*(ptr)))(*(ptr) - (value));                                                                                                                                                                          \
+        *(ptr) = _new;                                                                                                                                                                                                                                     \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _new;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_FETCH_ADD(ptr, value, mem)                                                                                                                                                                                                          \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _old = *(ptr);                                                                                                                                                                                                              \
+        *(ptr) = (MINI_OS_TYPEOF(*(ptr)))(_old + (value));                                                                                                                                                                                                 \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _old;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_FETCH_SUB(ptr, value, mem)                                                                                                                                                                                                          \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _old = *(ptr);                                                                                                                                                                                                              \
+        *(ptr) = (MINI_OS_TYPEOF(*(ptr)))(_old - (value));                                                                                                                                                                                                 \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _old;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_FETCH_OR(ptr, value, mem)                                                                                                                                                                                                           \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _old = *(ptr);                                                                                                                                                                                                              \
+        *(ptr) = (MINI_OS_TYPEOF(*(ptr)))(_old | (value));                                                                                                                                                                                                 \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _old;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_FETCH_AND(ptr, value, mem)                                                                                                                                                                                                          \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _old = *(ptr);                                                                                                                                                                                                              \
+        *(ptr) = (MINI_OS_TYPEOF(*(ptr)))(_old & (value));                                                                                                                                                                                                 \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _old;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_EXCHANGE(ptr, value, mem)                                                                                                                                                                                                           \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _old = *(ptr);                                                                                                                                                                                                              \
+        *(ptr) = (MINI_OS_TYPEOF(*(ptr)))(value);                                                                                                                                                                                                          \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _old;                                                                                                                                                                                                                                              \
+    })
+#define MINI_OS_ATOMIC_CAS(ptr, expected, desired, mem_success, mem_fail)                                                                                                                                                                                \
+    __extension__({                                                                                                                                                                                                                                        \
+        mini_os_irq_t          _irq = mini_os_irq_save();                                                                                                                                                                                                  \
+        MINI_OS_TYPEOF(*(ptr)) _cur = *(ptr);                                                                                                                                                                                                              \
+        mini_os_bool_t         _ok = (mini_os_bool_t)(_cur == *(expected));                                                                                                                                                                                \
+        if (_ok != MINI_OS_FALSE)                                                                                                                                                                                                                          \
+            *(ptr) = (MINI_OS_TYPEOF(*(ptr)))(desired);                                                                                                                                                                                                    \
+        else                                                                                                                                                                                                                                               \
+            *(expected) = _cur;                                                                                                                                                                                                                            \
+        mini_os_irq_restore(_irq);                                                                                                                                                                                                                         \
+        _ok;                                                                                                                                                                                                                                               \
+    })
+#define MINI_OS_ATOMIC_TEST_AND_SET(ptr, mem) (MINI_OS_ATOMIC_EXCHANGE((ptr), 1, (mem)) != 0)
+#else
 #define MINI_OS_ATOMIC_STORE(ptr, value, mem) __atomic_store_n((ptr), (value), (mem))
 #define MINI_OS_ATOMIC_LOAD(ptr, mem) __atomic_load_n((ptr), (mem))
 #define MINI_OS_ATOMIC_ADD_FETCH(ptr, value, mem) __atomic_add_fetch((ptr), (value), (mem))
 #define MINI_OS_ATOMIC_SUB_FETCH(ptr, value, mem) __atomic_sub_fetch((ptr), (value), (mem))
 #define MINI_OS_ATOMIC_FETCH_ADD(ptr, value, mem) __atomic_fetch_add((ptr), (value), (mem))
 #define MINI_OS_ATOMIC_FETCH_SUB(ptr, value, mem) __atomic_fetch_sub((ptr), (value), (mem))
+#define MINI_OS_ATOMIC_FETCH_OR(ptr, value, mem) __atomic_fetch_or((ptr), (value), (mem))
+#define MINI_OS_ATOMIC_FETCH_AND(ptr, value, mem) __atomic_fetch_and((ptr), (value), (mem))
 #define MINI_OS_ATOMIC_TEST_AND_SET(ptr, mem) __atomic_test_and_set((ptr), (mem))
-#define MINI_OS_ATOMIC_CAS(ptr, expected, desired, mem_success, mem_fail) __atomic_compare_exchange_n((ptr), (expected), (desired), MINI_OS_TRUE, (mem_success), (mem_fail))
+#define MINI_OS_ATOMIC_CAS(ptr, expected, desired, mem_success, mem_fail) __atomic_compare_exchange_n((ptr), (expected), (desired), MINI_OS_FALSE, (mem_success), (mem_fail))
 #define MINI_OS_ATOMIC_EXCHANGE(ptr, value, mem) __atomic_exchange_n((ptr), (value), (mem))
+#endif
 #define MINI_OS_ATOMIC_INIT(ptr, val) MINI_OS_ATOMIC_STORE((ptr), (val), MINI_OS_RELAXED)
 #else
 typedef mini_os_volatile_int8_t  mini_os_atomic_int8_t;
@@ -370,7 +445,13 @@ MINI_OS_ATOMIC_EXCHANGE_FN(uint32, mini_os_uint32_t, mini_os_volatile_uint32_t)
 
 #define MINI_OS_ATOMIC_TEST_AND_SET(ptr, mem) (MINI_OS_ATOMIC_EXCHANGE((ptr), 1, (mem)) != 0)
 #define MINI_OS_ATOMIC_RUNTIME_INIT(p, val) MINI_OS_ATOMIC_STORE((p), (val), MINI_OS_RELAXED)
+#ifdef __cplusplus
+#define MINI_OS_ASSERT(condition, fmt) static_assert(condition, fmt)
+#else
 #define MINI_OS_ASSERT(condition, fmt) _Static_assert(condition, fmt)
+#endif
+
+#include <critical.h>
 #endif
 
 /* Freestanding memory and string primitives */
@@ -455,7 +536,13 @@ MINI_OS_STATIC_INLINE void mini_os_set_name(char* dst, const char* name, mini_os
 #define MINI_OS_MEMORY_ALIGN_UP(x, a) ((((size_t)(x)) + ((size_t)(a) - 1u)) & (~((size_t)(a) - 1u)))
 #define MINI_OS_MEMORY_ALIGN_DOWN(x, a) (((size_t)(x)) & ~((size_t)(a) - 1u))
 
+#ifdef __cplusplus
+#define MINI_OS_ASSERT(condition, fmt) static_assert(condition, fmt)
+#else
 #define MINI_OS_ASSERT(condition, fmt) _Static_assert(condition, fmt)
+#endif
+
+#include <critical.h>
 
 /** Enclosing structure from member pointer (type-checked on GCC/Clang). */
 #if defined(__clang__) || defined(__GNUC__)

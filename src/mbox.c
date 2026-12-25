@@ -4,6 +4,7 @@
  * @brief Zero-copy ownership-transfer mailbox implementation.
  * @copyright SPDX-License-Identifier: Apache-2.0
  */
+#include "critical_internal.h"
 #include "minierr.h"
 #include <mbox.h>
 #include <memory.h>
@@ -34,15 +35,15 @@ static mini_os_err_t mini_os_mbox_lock_enter(mini_os_mbox_t* mbox, mini_os_tick_
         return MINI_OS_OK;
 
     aux = (mini_os_obj_is_heap_owned(&mbox->obj) != MINI_OS_FALSE) ? mbox->buf_base : MINI_OS_NULL;
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     mini_os_sync_wait_ref_push_ex(current, &mbox->obj, mbox, aux, sizeof(mini_os_mbox_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
 
     err = mini_os_mutex_lock(&mbox->lock, timeout_tick);
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     *out_ref_held = mini_os_sync_wait_ref_pop(current);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
     return err;
 }
 
@@ -85,14 +86,14 @@ static mini_os_err_t mini_os_mbox_verify_locked(mini_os_mbox_t* mbox)
     err = mini_os_permission_compute_digest_internal(mbox->buf_base, mbox->buf_size, tmp_digest, &active);
     if (err != MINI_OS_OK || (active != MINI_OS_FALSE && mini_os_permission_digest_equal_internal(tmp_digest, mbox->digest) == MINI_OS_FALSE))
     {
-        mini_os_irq_t irq = mini_os_irq_save();
+        mini_os_irq_t irq = mini_os_wait_lock_enter(&mbox->obj);
 
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT;
         mbox->holder_thread = MINI_OS_NULL;
         mbox->holder_uid = 0u;
         mbox->target_thread = MINI_OS_NULL;
         mbox->target_uid = 0u;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
         return MINI_OS_ERR_CORRUPT;
     }
     return MINI_OS_OK;
@@ -107,31 +108,31 @@ static void mini_os_mbox_reclaim_dead_holder_locked(mini_os_mbox_t* mbox)
     mini_os_bool_t    alive;
     mini_os_irq_t     irq;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     st = mbox->state;
     holder = mbox->holder_thread;
     alive = (holder != MINI_OS_NULL && holder->state != MINI_OS_THREAD_STATE_TERMINATED && holder->state != MINI_OS_THREAD_STATE_INVALID && holder->thread_uid == mbox->holder_uid) ? MINI_OS_TRUE : MINI_OS_FALSE;
     if ((st != (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING && st != (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) || alive != MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
         return;
     }
     mbox->holder_thread = MINI_OS_NULL;
     mbox->holder_uid = 0u;
     mbox->payload_len = 0u;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
 
     if (st == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED && mini_os_mbox_verify_locked(mbox) == MINI_OS_OK)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&mbox->obj);
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
     }
     else
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&mbox->obj);
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT;
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
     }
 }
 
@@ -289,7 +290,7 @@ static mini_os_err_t mini_os_mbox_delete_common(mini_os_mbox_t* mbox, mini_os_bo
     if (perm_err != MINI_OS_OK)
         return perm_err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     if ((mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING || mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) &&
         (mbox->holder_thread == MINI_OS_NULL || mbox->holder_thread->state == MINI_OS_THREAD_STATE_TERMINATED || mbox->holder_thread->state == MINI_OS_THREAD_STATE_INVALID || mbox->holder_thread->thread_uid != mbox->holder_uid))
     {
@@ -300,26 +301,26 @@ static mini_os_err_t mini_os_mbox_delete_common(mini_os_mbox_t* mbox, mini_os_bo
     active_holder = (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING || mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) ? MINI_OS_TRUE : MINI_OS_FALSE;
     if ((mini_os_obj_user_count(&mbox->obj) > 1u || active_holder != MINI_OS_FALSE) && mini_os_obj_is_kill_enabled(&mbox->obj) == MINI_OS_FALSE)
     {
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
         return MINI_OS_ERR_REJECT;
-    }
-    if (mini_os_obj_user_count(&mbox->obj) > 1u)
-    {
-        mini_os_bool_t wake_code = (mini_os_obj_kill_error(&mbox->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
-
-        if (mini_os_mbox_kill_list(mbox, is_static, wake_code, &mbox->send_wait_list) != MINI_OS_FALSE)
-            killed = MINI_OS_TRUE;
-        if (mini_os_mbox_kill_list(mbox, is_static, wake_code, &mbox->recv_wait_list) != MINI_OS_FALSE)
-            killed = MINI_OS_TRUE;
     }
     mbox->holder_thread = MINI_OS_NULL;
     mbox->holder_uid = 0u;
-    mini_os_irq_restore(irq);
-
     if (mini_os_obj_is_kill_enabled(&mbox->obj) != MINI_OS_FALSE)
-        (void)mini_os_mutex_delete_static(&mbox->lock);
+    {
+        if (mini_os_obj_user_count(&mbox->obj) > 1u)
+        {
+            mini_os_bool_t wake_code = (mini_os_obj_kill_error(&mbox->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
 
-    irq = mini_os_irq_save();
+            if (mini_os_mbox_kill_list(mbox, is_static, wake_code, &mbox->send_wait_list) != MINI_OS_FALSE)
+                killed = MINI_OS_TRUE;
+            if (mini_os_mbox_kill_list(mbox, is_static, wake_code, &mbox->recv_wait_list) != MINI_OS_FALSE)
+                killed = MINI_OS_TRUE;
+        }
+        mini_os_wait_lock_exit(&mbox->obj, irq);
+        (void)mini_os_mutex_delete_static(&mbox->lock);
+        irq = mini_os_wait_lock_enter(&mbox->obj);
+    }
     if (mini_os_obj_user_count(&mbox->obj) == 1u && is_static == MINI_OS_FALSE && mbox->buf_base != MINI_OS_NULL)
     {
         void* buf_base = mbox->buf_base;
@@ -328,7 +329,7 @@ static mini_os_err_t mini_os_mbox_delete_common(mini_os_mbox_t* mbox, mini_os_bo
         (void)mini_os_free(buf_base);
     }
     (void)mini_os_obj_request_destroy(&mbox->obj, mbox, sizeof(mini_os_mbox_t));
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
 
     if (killed != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
@@ -434,25 +435,25 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
             if (err != MINI_OS_OK)
             {
                 mini_os_mbox_lock_leave(mbox);
-                irq = mini_os_irq_save();
+                irq = mini_os_wait_lock_enter(&mbox->obj);
                 if (mini_os_sync_wake_all(&mbox->send_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE || mini_os_sync_wake_all(&mbox->recv_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&mbox->obj, irq);
                     (void)mini_os_schedule_preempt();
                 }
                 else
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&mbox->obj, irq);
                 }
                 break;
             }
 
-            irq = mini_os_irq_save();
+            irq = mini_os_wait_lock_enter(&mbox->obj);
             mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING;
             mbox->holder_thread = current;
             mbox->holder_uid = current->thread_uid;
             mbox->payload_len = 0u;
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mbox->obj, irq);
 
             mini_os_port_mpu_window_open(mbox->buf_base, mini_os_mbox_region_size(mbox), MINI_OS_PERM_RW);
             *out_buf = mbox->buf_base;
@@ -469,16 +470,16 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
             break;
         }
 
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&mbox->obj);
         if (mini_os_obj_is_destroyed(&mbox->obj) != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mbox->obj, irq);
             err = MINI_OS_ERR_DEAD;
             break;
         }
         if (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE || mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mbox->obj, irq);
             continue;
         }
         {
@@ -491,7 +492,7 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
 
                 if (remain == 0u)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&mbox->obj, irq);
                     err = MINI_OS_ERR_TIMEOUT;
                     break;
                 }
@@ -577,13 +578,13 @@ mini_os_err_t mini_os_mbox_post(mini_os_mbox_t* mbox, mini_os_size_t payload_len
         /* Caller was revoked while filling: scrub draft, re-sign FREE buffer, and wake next sender. */
         MINI_OS_MEMSET(mbox->buf_base, 0, mbox->buf_size);
         (void)mini_os_mbox_sign_locked(mbox);
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&mbox->obj);
         mbox->holder_thread = MINI_OS_NULL;
         mbox->holder_uid = 0u;
         mbox->payload_len = 0u;
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
         woken = mini_os_mbox_wake_one(&mbox->send_wait_list);
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
         mini_os_mbox_lock_leave(mbox);
         if (ref_held != MINI_OS_FALSE)
             mini_os_mbox_obj_release(mbox);
@@ -593,7 +594,7 @@ mini_os_err_t mini_os_mbox_post(mini_os_mbox_t* mbox, mini_os_size_t payload_len
     }
 
     err = mini_os_mbox_sign_locked(mbox);
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     mbox->holder_thread = MINI_OS_NULL;
     mbox->holder_uid = 0u;
     if (err == MINI_OS_OK)
@@ -608,7 +609,7 @@ mini_os_err_t mini_os_mbox_post(mini_os_mbox_t* mbox, mini_os_size_t payload_len
     {
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
 
     mini_os_mbox_lock_leave(mbox);
     if (ref_held != MINI_OS_FALSE)
@@ -702,26 +703,26 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
             if (err != MINI_OS_OK)
             {
                 mini_os_mbox_lock_leave(mbox);
-                irq = mini_os_irq_save();
+                irq = mini_os_wait_lock_enter(&mbox->obj);
                 if (mini_os_sync_wake_all(&mbox->send_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE || mini_os_sync_wake_all(&mbox->recv_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&mbox->obj, irq);
                     (void)mini_os_schedule_preempt();
                 }
                 else
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&mbox->obj, irq);
                 }
                 break;
             }
 
-            irq = mini_os_irq_save();
+            irq = mini_os_wait_lock_enter(&mbox->obj);
             mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED;
             mbox->holder_thread = current;
             mbox->holder_uid = current->thread_uid;
             mbox->target_thread = MINI_OS_NULL;
             mbox->target_uid = 0u;
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mbox->obj, irq);
 
             mini_os_port_mpu_window_open(mbox->buf_base, mini_os_mbox_region_size(mbox), MINI_OS_PERM_READ);
             *out_buf = mbox->buf_base;
@@ -740,17 +741,17 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
             break;
         }
 
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&mbox->obj);
         if (mini_os_obj_is_destroyed(&mbox->obj) != MINI_OS_FALSE)
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mbox->obj, irq);
             err = MINI_OS_ERR_DEAD;
             break;
         }
         match_target = (mbox->target_thread == MINI_OS_NULL || (mbox->target_thread == current && mbox->target_uid == current->thread_uid)) ? MINI_OS_TRUE : MINI_OS_FALSE;
         if (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT || (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_PENDING && match_target != MINI_OS_FALSE))
         {
-            mini_os_irq_restore(irq);
+            mini_os_wait_lock_exit(&mbox->obj, irq);
             continue;
         }
         {
@@ -763,7 +764,7 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
 
                 if (remain == 0u)
                 {
-                    mini_os_irq_restore(irq);
+                    mini_os_wait_lock_exit(&mbox->obj, irq);
                     err = MINI_OS_ERR_TIMEOUT;
                     break;
                 }
@@ -841,7 +842,7 @@ mini_os_err_t mini_os_mbox_release(mini_os_mbox_t* mbox)
         err = mini_os_mbox_sign_locked(mbox);
     }
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     mbox->holder_thread = MINI_OS_NULL;
     mbox->holder_uid = 0u;
     mbox->payload_len = 0u;
@@ -858,7 +859,7 @@ mini_os_err_t mini_os_mbox_release(mini_os_mbox_t* mbox)
         if (mini_os_sync_wake_all(&mbox->recv_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
             woken = MINI_OS_TRUE;
     }
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
 
     mini_os_mbox_lock_leave(mbox);
     if (ref_held != MINI_OS_FALSE)
@@ -907,7 +908,7 @@ mini_os_err_t mini_os_mbox_recover(mini_os_mbox_t* mbox)
     err = mini_os_mbox_sign_locked(mbox);
     if (err == MINI_OS_OK)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_wait_lock_enter(&mbox->obj);
         mbox->holder_thread = MINI_OS_NULL;
         mbox->holder_uid = 0u;
         mbox->target_thread = MINI_OS_NULL;
@@ -915,7 +916,7 @@ mini_os_err_t mini_os_mbox_recover(mini_os_mbox_t* mbox)
         mbox->payload_len = 0u;
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
         woken = mini_os_mbox_wake_one(&mbox->send_wait_list);
-        mini_os_irq_restore(irq);
+        mini_os_wait_lock_exit(&mbox->obj, irq);
     }
     mini_os_mbox_lock_leave(mbox);
 
@@ -937,9 +938,9 @@ mini_os_err_t mini_os_mbox_get_state(const mini_os_mbox_t* mbox, mini_os_mbox_st
     if (err != MINI_OS_OK && mini_os_permission_check_current(&mbox->obj, MINI_OS_PERM_WRITE) != MINI_OS_OK && mini_os_permission_check_admin(&mbox->obj) != MINI_OS_OK)
         return err;
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(&mbox->obj);
     *out_state = (mini_os_mbox_state_t)mbox->state;
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(&mbox->obj, irq);
     return MINI_OS_OK;
 }
 

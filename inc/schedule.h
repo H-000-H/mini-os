@@ -11,8 +11,10 @@
 extern "C"
 {
 #endif
+#include <ipi.h>
 #include <list.h>
 #include <mini_config.h>
+#include <port.h>
 #include <redef.h>
 #include <thread.h>
 
@@ -22,8 +24,60 @@ extern "C"
 /** @brief Convert milliseconds to ticks (integer math) */
 #define MINI_OS_MS_TO_TICK(ms) (((mini_os_uint32_t)(ms) * MINI_OS_DEFAULT_SYSTICK) / 1000u)
 
-extern mini_os_uint32_t g_priority;                           /**< Ready/running bitmap (bit i = priority i non-empty; 0 = highest) */
-extern mini_os_list_t   g_ready_running_list[MINI_OS_PRIORITY]; /**< Per-priority ready/running queue heads (running thread stays linked) */
+typedef struct mini_os_cpu_sched mini_os_cpu_sched_t;
+/**
+ * @brief Per-core private scheduler state (ready queues, time wheel, DL lists)
+ */
+struct mini_os_cpu_sched
+{
+    mini_os_uint32_t priority;                             /**< Ready/running bitmap (bit i = priority i non-empty; 0 = highest) */
+    mini_os_list_t   ready_running_list[MINI_OS_PRIORITY]; /**< Per-priority ready/running queue heads (running thread stays linked) */
+    mini_os_uint32_t runnable_count;                       /**< Number of non-idle READY/RUNNING threads on this core */
+    mini_os_uint8_t  current_priority;                     /**< Active priority on this core */
+    mini_os_uint32_t current_slot;                         /**< Active time-wheel slot on this core */
+    mini_os_list_t   wheel[MINI_OS_TICK_WHEEL];            /**< Per-core thread time wheel */
+#if MINI_OS_TICK_WHEEL_OPT
+    mini_os_uint32_t wheel_min_expire[MINI_OS_TICK_WHEEL];
+    mini_os_uint32_t wheel_bitmap;
+    mini_os_uint32_t wheel_nearest_expire;
+    mini_os_bool_t   wheel_nearest_valid;
+    mini_os_bool_t   wheel_nearest_dirty;
+#endif
+#if MINI_OS_THREAD_DEADLINE
+    mini_os_list_t   dl_ready_list;                        /**< Runnable DL + promoted threads in EDF order */
+    mini_os_list_t   dl_all_list;                          /**< Live DL tasks assigned to this core */
+    mini_os_uint64_t dl_this_bw;                           /**< Admitted DL bandwidth sum on this core */
+    mini_os_uint64_t dl_running_bw;                        /**< Contending DL bandwidth sum on this core */
+#endif
+};
+
+extern mini_os_cpu_sched_t g_cpu_sched[MINI_OS_CPU_NUM];
+extern mini_os_thread_t*   mini_os_current_threads[MINI_OS_CPU_NUM];
+
+MINI_OS_STATIC_INLINE mini_os_uint32_t mini_os_cpu_id(void)
+{
+#if MINI_OS_SMP
+    mini_os_uint32_t id = mini_os_port_core_id();
+    return (id < (mini_os_uint32_t)MINI_OS_CPU_NUM) ? id : 0u;
+#else
+    return 0u;
+#endif
+}
+
+MINI_OS_STATIC_INLINE mini_os_cpu_sched_t* mini_os_cpu_sched_current(void) { return &g_cpu_sched[mini_os_cpu_id()]; }
+
+MINI_OS_STATIC_INLINE mini_os_cpu_sched_t* mini_os_cpu_sched_of(const mini_os_thread_t* thread)
+{
+#if MINI_OS_SMP
+    mini_os_uint32_t id = (thread != MINI_OS_NULL) ? (mini_os_uint32_t)thread->core_id : 0u;
+    return &g_cpu_sched[(id < (mini_os_uint32_t)MINI_OS_CPU_NUM) ? id : 0u];
+#else
+    (void)thread;
+    return &g_cpu_sched[0];
+#endif
+}
+
+#define mini_os_current_thread (mini_os_current_threads[mini_os_cpu_id()])
 
 typedef struct mini_os_schedule mini_os_schedule_t;
 /**
@@ -49,6 +103,52 @@ mini_os_err_t mini_os_schedule_init(void);
  * @return MINI_OS_OK
  */
 mini_os_err_t mini_os_schedule_start(void);
+
+/**
+ * @brief Configure local exception priorities and start scheduling on a secondary core
+ * @return MINI_OS_OK, or MINI_OS_ERR_INVAL if invoked on core 0 or out-of-range core ID
+ */
+mini_os_err_t mini_os_schedule_start_secondary(void);
+
+/** @brief Return bitmask of CPU cores currently online in the SMP scheduler. */
+mini_os_uint32_t mini_os_smp_online_mask(void);
+
+/** @brief Return MINI_OS_TRUE when @p core_id has come online in the scheduler. */
+mini_os_bool_t mini_os_smp_is_core_online(mini_os_uint32_t core_id);
+
+/** @brief Broadcast `MINI_OS_IPI_OP_HALT` to other online cores and freeze the local core in WFI. */
+void mini_os_smp_panic_halt(void);
+
+/**
+ * @brief Attempt to pull one runnable thread from another busy core onto current core (called by Idle)
+ * @return MINI_OS_TRUE if a thread was pulled and current core should yield
+ */
+mini_os_bool_t mini_os_schedule_idle_pull(void);
+
+/**
+ * @brief Check if @p core_id needs preemption and trigger PendSV (local) or IPI (remote)
+ * @param[in] core_id Target core index
+ */
+void mini_os_schedule_preempt_core(mini_os_uint32_t core_id);
+
+/**
+ * @brief Select the least-loaded core allowed by @p cpu_mask for newly created threads
+ * @param[in] cpu_mask Allowed core bitmask
+ * @param[in] is_dl    MINI_OS_TRUE when picking for a SCHED_DEADLINE thread
+ * @param[in] runtime  DL runtime in ticks (used when @p is_dl is true)
+ * @param[in] period   DL period in ticks (used when @p is_dl is true)
+ * @return Selected core index
+ */
+mini_os_uint32_t mini_os_schedule_pick_core(mini_os_uint32_t cpu_mask, mini_os_bool_t is_dl, mini_os_tick_t runtime, mini_os_tick_t period);
+
+/**
+ * @brief Move an off-CPU thread to @p dst_core while holding the kernel critical section
+ * @param[in] thread         Target thread
+ * @param[in] dst_core       Destination core index
+ * @param[in] stamp_cooldown Record migration timestamp for anti-pingpong cooldown
+ * @return MINI_OS_OK on success, MINI_OS_ERR_BUSY if running or DL cap exceeded, MINI_OS_ERR_INVAL on bad args
+ */
+mini_os_err_t mini_os_schedule_migrate_locked(mini_os_thread_t* thread, mini_os_uint32_t dst_core, mini_os_bool_t stamp_cooldown);
 
 /**
  * @brief Trigger an immediate context switch from thread context
@@ -189,14 +289,20 @@ void mini_os_sync_wake_thread(mini_os_thread_t* thread, mini_os_bool_t succeeded
  */
 mini_os_bool_t mini_os_sync_wake_all(mini_os_list_t* wait_list, mini_os_bool_t succeeded);
 
-/** @brief Return highest ready priority (lowest bit index), or MINI_OS_PRIORITY if none */
-MINI_OS_STATIC_INLINE mini_os_uint8_t mini_os_get_highest_priority(void)
+/** @brief Return highest ready priority on @p cpu (lowest bit index), or MINI_OS_PRIORITY if none */
+MINI_OS_STATIC_INLINE mini_os_uint8_t mini_os_cpu_highest_priority(const mini_os_cpu_sched_t* cpu)
 {
-    mini_os_uint32_t group = g_priority;
+    mini_os_uint32_t group = cpu->priority;
 
     if (group == 0u)
         return (mini_os_uint8_t)MINI_OS_PRIORITY;
     return (mini_os_uint8_t)MINI_OS_CTZ(group);
+}
+
+/** @brief Return highest ready priority on current core (lowest bit index), or MINI_OS_PRIORITY if none */
+MINI_OS_STATIC_INLINE mini_os_uint8_t mini_os_get_highest_priority(void)
+{
+    return mini_os_cpu_highest_priority(mini_os_cpu_sched_current());
 }
 
 #if MINI_OS_LONG_TIME
@@ -269,6 +375,7 @@ void mini_os_tickless_step(mini_os_uint32_t elapsed_ticks);
  * @return MINI_OS_OK if admitted, MINI_OS_ERR_BUSY if cap (95%) would be exceeded
  */
 mini_os_err_t mini_os_dl_bandwidth_reserve(mini_os_tick_t runtime, mini_os_tick_t period);
+mini_os_err_t mini_os_dl_bandwidth_reserve_core(mini_os_uint32_t core_id, mini_os_tick_t runtime, mini_os_tick_t period);
 
 /** @brief Register/unregister a DL task in s_dl_all_list for periodic boundary sweeps */
 void mini_os_dl_all_list_add(mini_os_thread_t* thread);
@@ -280,6 +387,7 @@ void mini_os_dl_all_list_remove(mini_os_thread_t* thread);
  * @param[in] period Admitted period in ticks
  */
 void mini_os_dl_bandwidth_release(mini_os_tick_t runtime, mini_os_tick_t period);
+void mini_os_dl_bandwidth_release_core(mini_os_uint32_t core_id, mini_os_tick_t runtime, mini_os_tick_t period);
 
 /**
  * @brief Callback invoked when a DL job misses its deadline

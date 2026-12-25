@@ -6,8 +6,13 @@
  */
 #include <schedule.h>
 
+#include "critical_internal.h"
 #include "minierr.h"
+#include <ipi.h>
 #include <list.h>
+#if MINI_OS_WORKQUEUE
+#include <workqueue.h>
+#endif
 #include <mini_config.h>
 #if MINI_OS_MPU
 #include <mpu.h>
@@ -18,12 +23,248 @@
 #include <thread.h>
 #include <timer.h>
 
-mini_os_uint32_t g_priority = 0u;
-mini_os_list_t   g_ready_running_list[MINI_OS_PRIORITY];
+mini_os_cpu_sched_t g_cpu_sched[MINI_OS_CPU_NUM];
 
-extern mini_os_thread_t* mini_os_current_thread;
+static mini_os_atomic_uint8_t  s_smp_primary_ready = 0u;
+static mini_os_atomic_uint32_t s_smp_online_mask = 0u;
 
-static mini_os_uint8_t s_current_priority = 0;
+mini_os_uint32_t mini_os_smp_online_mask(void) { return MINI_OS_ATOMIC_LOAD(&s_smp_online_mask, MINI_OS_ACQUIRE); }
+
+mini_os_bool_t mini_os_smp_is_core_online(mini_os_uint32_t core_id)
+{
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_FALSE;
+    return ((mini_os_smp_online_mask() & (1u << core_id)) != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+}
+
+void mini_os_smp_panic_halt(void)
+{
+#if MINI_OS_SMP
+    mini_os_uint32_t self = mini_os_port_core_id();
+    mini_os_uint32_t mask = mini_os_smp_online_mask();
+    mini_os_uint32_t c;
+
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
+    {
+        if (c != self && (mask & (1u << c)) != 0u)
+            (void)mini_os_ipi_send(c, MINI_OS_IPI_OP_HALT);
+    }
+#endif
+    mini_os_irq_disable();
+    for (;;)
+        mini_os_wfi();
+}
+
+static mini_os_smp_lock_t s_tick_lock = MINI_OS_SMP_LOCK_INIT;
+
+#if MINI_OS_SMP
+MINI_OS_ASSERT((MINI_OS_WAIT_LOCK_BUCKETS >= 1u) && ((MINI_OS_WAIT_LOCK_BUCKETS & (MINI_OS_WAIT_LOCK_BUCKETS - 1u)) == 0u), "MINI_OS_WAIT_LOCK_BUCKETS must be a power of 2");
+
+static mini_os_smp_lock_t s_kernel_lock = MINI_OS_SMP_LOCK_INIT;
+static mini_os_smp_lock_t s_thread_lock = MINI_OS_SMP_LOCK_INIT;
+static mini_os_smp_lock_t s_mutex_pi_lock = MINI_OS_SMP_LOCK_INIT;
+static mini_os_smp_lock_t s_wait_locks[MINI_OS_WAIT_LOCK_BUCKETS];
+static mini_os_smp_lock_t s_sched_locks[MINI_OS_CPU_NUM];
+static mini_os_smp_lock_t s_timer_lock = MINI_OS_SMP_LOCK_INIT;
+static mini_os_smp_lock_t s_mpu_lock = MINI_OS_SMP_LOCK_INIT;
+static mini_os_smp_lock_t s_registry_lock = MINI_OS_SMP_LOCK_INIT;
+static mini_os_smp_lock_t s_hook_lock = MINI_OS_SMP_LOCK_INIT;
+
+static void mini_os_lock_acquire_masked(mini_os_smp_lock_t* lock)
+{
+    mini_os_uint32_t owner_tag = mini_os_port_core_id() + 1u;
+
+    if (MINI_OS_ATOMIC_LOAD(&lock->owner_plus_one, MINI_OS_RELAXED) == owner_tag)
+    {
+        lock->nest++;
+        return;
+    }
+    while (MINI_OS_ATOMIC_TEST_AND_SET(&lock->locked, MINI_OS_ACQUIRE))
+    {
+        while (MINI_OS_ATOMIC_LOAD(&lock->locked, MINI_OS_RELAXED) != 0)
+            mini_os_pause();
+    }
+    MINI_OS_ATOMIC_STORE(&lock->owner_plus_one, owner_tag, MINI_OS_RELAXED);
+    lock->nest = 1u;
+}
+
+static void mini_os_lock_release_masked(mini_os_smp_lock_t* lock)
+{
+    if (lock->nest > 0u)
+    {
+        lock->nest--;
+        if (lock->nest == 0u)
+        {
+            MINI_OS_ATOMIC_STORE(&lock->owner_plus_one, 0u, MINI_OS_RELAXED);
+            MINI_OS_ATOMIC_STORE(&lock->locked, 0, MINI_OS_RELEASE);
+        }
+    }
+}
+
+void mini_os_lock_init(mini_os_smp_lock_t* lock)
+{
+    if (lock == MINI_OS_NULL)
+        return;
+    MINI_OS_ATOMIC_STORE(&lock->locked, 0, MINI_OS_RELAXED);
+    MINI_OS_ATOMIC_STORE(&lock->owner_plus_one, 0u, MINI_OS_RELAXED);
+    lock->nest = 0u;
+    lock->saved_irq = 0;
+}
+
+mini_os_irq_t mini_os_lock_enter(mini_os_smp_lock_t* lock)
+{
+    mini_os_irq_t irq = mini_os_irq_save();
+
+    mini_os_lock_acquire_masked(lock);
+    return irq;
+}
+
+void mini_os_lock_exit(mini_os_smp_lock_t* lock, mini_os_irq_t irq_level)
+{
+    mini_os_lock_release_masked(lock);
+    mini_os_irq_restore(irq_level);
+}
+
+mini_os_err_t mini_os_spinlock_init(mini_os_spinlock_t* spinlock)
+{
+    if (spinlock == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    mini_os_lock_init(spinlock);
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_spinlock_lock(mini_os_spinlock_t* spinlock)
+{
+    mini_os_irq_t irq;
+
+    if (spinlock == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    irq = mini_os_irq_save();
+    mini_os_lock_acquire_masked(spinlock);
+    if (spinlock->nest == 1u)
+        spinlock->saved_irq = irq;
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_spinlock_unlock(mini_os_spinlock_t* spinlock)
+{
+    mini_os_uint32_t owner_tag;
+
+    if (spinlock == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    owner_tag = mini_os_port_core_id() + 1u;
+    if (MINI_OS_ATOMIC_LOAD(&spinlock->owner_plus_one, MINI_OS_RELAXED) != owner_tag || spinlock->nest == 0u)
+        return MINI_OS_ERR_INVAL;
+    if (spinlock->nest > 1u)
+    {
+        spinlock->nest--;
+        return MINI_OS_OK;
+    }
+    {
+        mini_os_irq_t irq = spinlock->saved_irq;
+
+        spinlock->saved_irq = 0;
+        mini_os_lock_release_masked(spinlock);
+        mini_os_irq_restore(irq);
+    }
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_spinlock_is_locked(mini_os_spinlock_t* spinlock, mini_os_bool_t* locked)
+{
+    if (spinlock == MINI_OS_NULL || locked == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    *locked = (MINI_OS_ATOMIC_LOAD(&spinlock->locked, MINI_OS_RELAXED) != 0) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    return MINI_OS_OK;
+}
+
+mini_os_irq_t mini_os_critical_enter(void) { return mini_os_lock_enter(&s_kernel_lock); }
+
+void mini_os_critical_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_kernel_lock, irq_level); }
+
+void mini_os_critical_enter_raw(void)
+{
+    mini_os_irq_disable();
+    mini_os_lock_acquire_masked(&s_kernel_lock);
+}
+
+void mini_os_critical_exit_raw(void)
+{
+    mini_os_lock_release_masked(&s_kernel_lock);
+    mini_os_irq_enable();
+}
+
+mini_os_irq_t mini_os_thread_lock_enter(void) { return mini_os_lock_enter(&s_thread_lock); }
+
+void mini_os_thread_lock_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_thread_lock, irq_level); }
+
+mini_os_irq_t mini_os_mutex_lock_enter(void) { return mini_os_lock_enter(&s_mutex_pi_lock); }
+
+void mini_os_mutex_lock_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_mutex_pi_lock, irq_level); }
+
+mini_os_smp_lock_t* mini_os_mutex_lock_handle(void) { return &s_mutex_pi_lock; }
+
+mini_os_smp_lock_t* mini_os_wait_lock_of(const void* obj)
+{
+    mini_os_size_t h = (mini_os_size_t)obj;
+    mini_os_size_t idx = ((h >> 4) ^ (h >> 10)) & ((mini_os_size_t)MINI_OS_WAIT_LOCK_BUCKETS - 1u);
+
+    return &s_wait_locks[idx];
+}
+
+mini_os_irq_t mini_os_wait_lock_enter(const void* obj) { return mini_os_lock_enter(mini_os_wait_lock_of(obj)); }
+
+void mini_os_wait_lock_exit(const void* obj, mini_os_irq_t irq_level) { mini_os_lock_exit(mini_os_wait_lock_of(obj), irq_level); }
+
+mini_os_irq_t mini_os_sched_lock_enter_core(mini_os_uint32_t core_id)
+{
+    mini_os_uint32_t c = (core_id < (mini_os_uint32_t)MINI_OS_CPU_NUM) ? core_id : 0u;
+
+    return mini_os_lock_enter(&s_sched_locks[c]);
+}
+
+void mini_os_sched_lock_exit_core(mini_os_uint32_t core_id, mini_os_irq_t irq_level)
+{
+    mini_os_uint32_t c = (core_id < (mini_os_uint32_t)MINI_OS_CPU_NUM) ? core_id : 0u;
+
+    mini_os_lock_exit(&s_sched_locks[c], irq_level);
+}
+
+mini_os_irq_t mini_os_sched_lock_enter_all(void)
+{
+    mini_os_irq_t    irq = mini_os_irq_save();
+    mini_os_uint32_t c;
+
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
+        mini_os_lock_acquire_masked(&s_sched_locks[c]);
+    return irq;
+}
+
+void mini_os_sched_lock_exit_all(mini_os_irq_t irq_level)
+{
+    mini_os_uint32_t c;
+
+    for (c = (mini_os_uint32_t)MINI_OS_CPU_NUM; c > 0u; c--)
+        mini_os_lock_release_masked(&s_sched_locks[c - 1u]);
+    mini_os_irq_restore(irq_level);
+}
+
+mini_os_irq_t mini_os_timer_lock_enter(void) { return mini_os_lock_enter(&s_timer_lock); }
+
+void mini_os_timer_lock_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_timer_lock, irq_level); }
+
+mini_os_irq_t mini_os_mpu_lock_enter(void) { return mini_os_lock_enter(&s_mpu_lock); }
+
+void mini_os_mpu_lock_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_mpu_lock, irq_level); }
+
+mini_os_irq_t mini_os_registry_lock_enter(void) { return mini_os_lock_enter(&s_registry_lock); }
+
+void mini_os_registry_lock_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_registry_lock, irq_level); }
+
+mini_os_irq_t mini_os_hook_lock_enter(void) { return mini_os_lock_enter(&s_hook_lock); }
+
+void mini_os_hook_lock_exit(mini_os_irq_t irq_level) { mini_os_lock_exit(&s_hook_lock, irq_level); }
+#endif /* MINI_OS_SMP */
 
 mini_os_uint32_t g_global_tick = 0;
 #if MINI_OS_LONG_TIME
@@ -33,60 +274,68 @@ mini_os_uint32_t g_global_tick_overflow = 0;
 MINI_OS_ASSERT(MINI_OS_PRIORITY >= 2 && MINI_OS_PRIORITY <= 32, "MINI_OS_PRIORITY must be in [2, 32] (single 32-bit ready bitmap)");
 #if MINI_OS_TICK_WHEEL_OPT
 MINI_OS_ASSERT(MINI_OS_TICK_WHEEL == 31u, "MINI_OS_TICK_WHEEL_OPT requires 31-slot Mersenne prime wheel");
-
-static mini_os_list_t   s_wheel[MINI_OS_TICK_WHEEL];
-static mini_os_uint32_t s_wheel_min_expire[MINI_OS_TICK_WHEEL];
-static mini_os_uint32_t s_wheel_bitmap = 0u;
-static mini_os_uint32_t s_wheel_nearest_expire = 0u;
-static mini_os_bool_t   s_wheel_nearest_valid = MINI_OS_FALSE;
-static mini_os_bool_t   s_wheel_nearest_dirty = MINI_OS_FALSE;
 #else
 MINI_OS_ASSERT((MINI_OS_TICK_WHEEL & MINI_OS_TICK_WHEEL_MASK) == 0, "MINI_OS_TICK_WHEEL must be a power of 2");
-
-static mini_os_list_t s_wheel[MINI_OS_TICK_WHEEL];
 #endif
 
 #if MINI_OS_THREAD_DEADLINE
-/* Runnable DL + deadline-promoted threads in global EDF order (not tracked in g_priority). */
-static mini_os_list_t s_dl_ready_list;
-/* Every live SCHED_DEADLINE task (ready or blocked) so SysTick catches deadlines missed while sleeping. */
-static mini_os_list_t s_dl_all_list;
-
 /* True for real DL tasks and mutex holders promoted via dl_deadline_inherit != 0 (so DL waiters
  * are not preempted by later-deadline DL tasks; promoted holders have dl_period == 0 and bypass CBS).
  * Caller holds IRQ lock. */
 MINI_OS_STATIC_INLINE mini_os_bool_t mini_os_dl_scheduled(const mini_os_thread_t* thread) { return (mini_os_bool_t)(thread->sched_policy == MINI_OS_SCHED_DEADLINE || thread->dl_deadline_inherit != 0); }
 #endif /* MINI_OS_THREAD_DEADLINE */
 
-static mini_os_uint32_t s_current_slot = 0;
-
 #if MINI_OS_THREAD_DEADLINE
 #define MINI_OS_DL_BW_SCALE (1u << 20)
 #define MINI_OS_DL_BW_MAX ((mini_os_uint64_t)(95u) * MINI_OS_DL_BW_SCALE / 100u)
 
-/* Admitted DL bandwidth sum (changes only on create/teardown/set_bandwidth). */
-static mini_os_uint64_t s_dl_this_bw = 0u;
-/* Contending DL bandwidth sum in s_dl_ready_list; (s_dl_this_bw - s_dl_running_bw) is GRUB-reclaimable. */
-static mini_os_uint64_t s_dl_running_bw = 0u;
-
 /* Task bandwidth (runtime / period) in 1/2^20 CPU units. */
 static mini_os_uint64_t mini_os_dl_bw_of(mini_os_tick_t runtime, mini_os_tick_t period) { return ((mini_os_uint64_t)runtime * (mini_os_uint64_t)MINI_OS_DL_BW_SCALE) / (mini_os_uint64_t)period; }
 
+mini_os_err_t mini_os_dl_bandwidth_reserve_core(mini_os_uint32_t core_id, mini_os_tick_t runtime, mini_os_tick_t period)
+{
+    mini_os_cpu_sched_t* cpu;
+    mini_os_uint64_t     add;
+    mini_os_irq_t        irq;
+
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_ERR_INVAL;
+    irq = mini_os_sched_lock_enter_core(core_id);
+    cpu = &g_cpu_sched[core_id];
+    add = mini_os_dl_bw_of(runtime, period);
+    if (cpu->dl_this_bw + add > (mini_os_uint64_t)MINI_OS_DL_BW_MAX)
+    {
+        mini_os_sched_lock_exit_core(core_id, irq);
+        return MINI_OS_ERR_BUSY;
+    }
+    cpu->dl_this_bw += add;
+    mini_os_sched_lock_exit_core(core_id, irq);
+    return MINI_OS_OK;
+}
+
 mini_os_err_t mini_os_dl_bandwidth_reserve(mini_os_tick_t runtime, mini_os_tick_t period)
 {
-    mini_os_uint64_t add = mini_os_dl_bw_of(runtime, period);
+    return mini_os_dl_bandwidth_reserve_core(mini_os_cpu_id(), runtime, period);
+}
 
-    if (s_dl_this_bw + add > (mini_os_uint64_t)MINI_OS_DL_BW_MAX)
-        return MINI_OS_ERR_BUSY;
-    s_dl_this_bw += add;
-    return MINI_OS_OK;
+void mini_os_dl_bandwidth_release_core(mini_os_uint32_t core_id, mini_os_tick_t runtime, mini_os_tick_t period)
+{
+    mini_os_cpu_sched_t* cpu;
+    mini_os_uint64_t     sub;
+    mini_os_irq_t        irq;
+
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return;
+    irq = mini_os_sched_lock_enter_core(core_id);
+    cpu = &g_cpu_sched[core_id];
+    sub = mini_os_dl_bw_of(runtime, period);
+    cpu->dl_this_bw = (cpu->dl_this_bw >= sub) ? (cpu->dl_this_bw - sub) : 0u;
+    mini_os_sched_lock_exit_core(core_id, irq);
 }
 
 void mini_os_dl_bandwidth_release(mini_os_tick_t runtime, mini_os_tick_t period)
 {
-    mini_os_uint64_t sub = mini_os_dl_bw_of(runtime, period);
-
-    s_dl_this_bw = (s_dl_this_bw >= sub) ? (s_dl_this_bw - sub) : 0u;
+    mini_os_dl_bandwidth_release_core(mini_os_cpu_id(), runtime, period);
 }
 
 static mini_os_dl_miss_hook_t s_dl_miss_hook = MINI_OS_NULL;
@@ -94,17 +343,28 @@ static void*                  s_dl_miss_param = MINI_OS_NULL;
 
 mini_os_err_t mini_os_dl_miss_hook_set(mini_os_dl_miss_hook_t hook, void* param)
 {
+    mini_os_irq_t irq = mini_os_hook_lock_enter();
+
     s_dl_miss_hook = hook;
-    s_dl_miss_param = param;
+    s_dl_miss_param = (hook != MINI_OS_NULL) ? param : MINI_OS_NULL;
+    mini_os_hook_lock_exit(irq);
     return MINI_OS_OK;
 }
 
 /* Count deadline miss and invoke hook before advancing dl_deadline_time. */
 static void mini_os_dl_report_miss(mini_os_thread_t* thread)
 {
+    mini_os_dl_miss_hook_t hook;
+    void*                  param;
+    mini_os_irq_t          irq = mini_os_hook_lock_enter();
+
+    hook = s_dl_miss_hook;
+    param = s_dl_miss_param;
+    mini_os_hook_lock_exit(irq);
+
     thread->dl_miss_count++;
-    if (s_dl_miss_hook != MINI_OS_NULL)
-        s_dl_miss_hook(thread, thread->dl_deadline_time, s_dl_miss_param);
+    if (hook != MINI_OS_NULL)
+        hook(thread, thread->dl_deadline_time, param);
 }
 
 static mini_os_dl_finish_hook_t s_dl_finish_hook = MINI_OS_NULL;
@@ -112,57 +372,76 @@ static void*                    s_dl_finish_param = MINI_OS_NULL;
 
 mini_os_err_t mini_os_dl_finish_hook_set(mini_os_dl_finish_hook_t hook, void* param)
 {
+    mini_os_irq_t irq = mini_os_hook_lock_enter();
+
     s_dl_finish_hook = hook;
-    s_dl_finish_param = param;
+    s_dl_finish_param = (hook != MINI_OS_NULL) ? param : MINI_OS_NULL;
+    mini_os_hook_lock_exit(irq);
     return MINI_OS_OK;
 }
 
 /* Count completed job and invoke hook in thread context. */
 static void mini_os_dl_report_finish(mini_os_thread_t* thread)
 {
+    mini_os_dl_finish_hook_t hook;
+    void*                    param;
+    mini_os_irq_t            irq = mini_os_hook_lock_enter();
+
+    hook = s_dl_finish_hook;
+    param = s_dl_finish_param;
+    mini_os_hook_lock_exit(irq);
+
     thread->dl_finish_count++;
-    if (s_dl_finish_hook != MINI_OS_NULL)
-        s_dl_finish_hook(thread, thread->dl_deadline_time, s_dl_finish_param);
+    if (hook != MINI_OS_NULL)
+        hook(thread, thread->dl_deadline_time, param);
 }
 
 static void mini_os_dl_new_job(mini_os_thread_t* thread, mini_os_uint32_t now);
-static void mini_os_dl_list_insert(mini_os_thread_t* thread);
+static void mini_os_dl_list_insert(mini_os_cpu_sched_t* cpu, mini_os_thread_t* thread);
 #endif /* MINI_OS_THREAD_DEADLINE */
 
 mini_os_err_t mini_os_schedule_init(void)
 {
+    mini_os_uint32_t c;
     mini_os_uint32_t i;
 
-    g_priority = 0;
-    for (i = 0; i < (mini_os_uint32_t)MINI_OS_PRIORITY; i++)
-        mini_os_list_init(&g_ready_running_list[i]);
-    for (i = 0; i < (mini_os_uint32_t)MINI_OS_TICK_WHEEL; i++)
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
     {
-        mini_os_list_init(&s_wheel[i]);
+        mini_os_cpu_sched_t* cpu = &g_cpu_sched[c];
+
+        cpu->priority = 0u;
+        cpu->runnable_count = 0u;
+        cpu->current_priority = 0u;
+        cpu->current_slot = 0u;
+        for (i = 0u; i < (mini_os_uint32_t)MINI_OS_PRIORITY; i++)
+            mini_os_list_init(&cpu->ready_running_list[i]);
+        for (i = 0u; i < (mini_os_uint32_t)MINI_OS_TICK_WHEEL; i++)
+        {
+            mini_os_list_init(&cpu->wheel[i]);
 #if MINI_OS_TICK_WHEEL_OPT
-        s_wheel_min_expire[i] = 0u;
+            cpu->wheel_min_expire[i] = 0u;
 #endif
-    }
+        }
 #if MINI_OS_TICK_WHEEL_OPT
-    s_wheel_bitmap = 0u;
-    s_wheel_nearest_expire = 0u;
-    s_wheel_nearest_valid = MINI_OS_FALSE;
-    s_wheel_nearest_dirty = MINI_OS_FALSE;
+        cpu->wheel_bitmap = 0u;
+        cpu->wheel_nearest_expire = 0u;
+        cpu->wheel_nearest_valid = MINI_OS_FALSE;
+        cpu->wheel_nearest_dirty = MINI_OS_FALSE;
 #endif
 #if MINI_OS_THREAD_DEADLINE
-    mini_os_list_init(&s_dl_ready_list);
-    mini_os_list_init(&s_dl_all_list);
-    s_dl_this_bw = 0u;
-    s_dl_running_bw = 0u;
+        mini_os_list_init(&cpu->dl_ready_list);
+        mini_os_list_init(&cpu->dl_all_list);
+        cpu->dl_this_bw = 0u;
+        cpu->dl_running_bw = 0u;
 #endif
-    s_current_slot = 0;
+    }
+    mini_os_ipi_init();
+    MINI_OS_ATOMIC_STORE(&s_smp_primary_ready, 0u, MINI_OS_RELAXED);
+    MINI_OS_ATOMIC_STORE(&s_smp_online_mask, 0u, MINI_OS_RELAXED);
     return MINI_OS_OK;
 }
 
-/* Leave CONTROL.SPSEL untouched: PSP holds MINI_OS_NONE_THREAD_TO_RESTORE (0), so
- * switching SPSEL before PendSV entry would stack onto 0xFFFFFFE0; PendSV's EXC_RETURN
- * switches Thread mode onto PSP once the first thread's SP is loaded. */
-mini_os_err_t mini_os_schedule_start(void)
+static void mini_os_schedule_start_local(void)
 {
     /* Lowest implemented NVIC priority field for PendSV; one step higher for SysTick when
      * MINI_OS_IRQ_MAX_SYSCALL_PRIORITY permits, else share lowest priority under BASEPRI cap. */
@@ -179,47 +458,137 @@ mini_os_err_t mini_os_schedule_start(void)
     mini_os_psp_set(MINI_OS_NONE_THREAD_TO_RESTORE);
     mini_os_yield_trigger();
     mini_os_irq_enable();
+}
+
+/* Leave CONTROL.SPSEL untouched: PSP holds MINI_OS_NONE_THREAD_TO_RESTORE (0), so
+ * switching SPSEL before PendSV entry would stack onto 0xFFFFFFE0; PendSV's EXC_RETURN
+ * switches Thread mode onto PSP once the first thread's SP is loaded. */
+mini_os_err_t mini_os_schedule_start(void)
+{
+    (void)MINI_OS_ATOMIC_FETCH_OR(&s_smp_online_mask, 1u, MINI_OS_ACQ_REL);
+    MINI_OS_ATOMIC_STORE(&s_smp_primary_ready, 1u, MINI_OS_RELEASE);
+    mini_os_sev();
+    mini_os_schedule_start_local();
     return MINI_OS_OK;
 }
 
-/* Select next runnable thread and publish in mini_os_current_thread (called from PendSV). */
+mini_os_err_t mini_os_schedule_start_secondary(void)
+{
+#if MINI_OS_SMP
+    mini_os_uint32_t core = mini_os_port_core_id();
+
+    if (core == 0u || core >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_ERR_INVAL;
+    while (MINI_OS_ATOMIC_LOAD(&s_smp_primary_ready, MINI_OS_ACQUIRE) == 0u)
+        mini_os_wfe();
+    mini_os_port_secondary_cpu_init();
+#if MINI_OS_SMP_PER_CORE_SYSTICK
+    mini_os_systick_init(0u);
+#endif
+    (void)MINI_OS_ATOMIC_FETCH_OR(&s_smp_online_mask, (1u << core), MINI_OS_ACQ_REL);
+    mini_os_schedule_start_local();
+    return MINI_OS_OK;
+#else
+    return MINI_OS_ERR_NOTSUPP;
+#endif
+}
+
+/* Select next runnable thread on current core and publish in mini_os_current_thread (called from PendSV). */
 mini_os_err_t mini_os_schedule_switch(void)
 {
-    mini_os_list_t*   next_node;
-    mini_os_thread_t* next_thread;
+    mini_os_uint32_t     core = mini_os_cpu_id();
+    mini_os_irq_t        irq_level = mini_os_sched_lock_enter_core(core);
+    mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
+    mini_os_thread_t*    cur = mini_os_current_threads[core];
+    mini_os_list_t*      next_node;
+    mini_os_thread_t*    next_thread;
 
-    if (mini_os_current_thread != MINI_OS_NULL)
+    if (cur != MINI_OS_NULL)
     {
 #if MINI_OS_STACK_OVERFLOW_CHECK
-        if (mini_os_current_thread->stack_addr != MINI_OS_NULL &&
-            (*(volatile mini_os_uint32_t*)mini_os_current_thread->stack_addr != MINI_OS_STACK_MAGIC ||
-             (mini_os_uint8_t*)mini_os_current_thread->sp < (mini_os_uint8_t*)mini_os_current_thread->stack_addr + sizeof(mini_os_uint32_t)))
+        if (cur->stack_addr != MINI_OS_NULL &&
+            (*(volatile mini_os_uint32_t*)cur->stack_addr != MINI_OS_STACK_MAGIC ||
+             (mini_os_uint8_t*)cur->sp < (mini_os_uint8_t*)cur->stack_addr + sizeof(mini_os_uint32_t)))
         {
-            for (;;)
-            {
-            }
+            mini_os_sched_lock_exit_core(core, irq_level);
+            mini_os_smp_panic_halt();
         }
 #endif
-        if (mini_os_current_thread->state == MINI_OS_THREAD_STATE_RUNNING)
-            mini_os_current_thread->state = MINI_OS_THREAD_STATE_READY;
+        if (cur->sp != MINI_OS_NULL && cur->stack_addr != MINI_OS_NULL)
+        {
+            const mini_os_uint8_t* sp_ptr = (const mini_os_uint8_t*)cur->sp;
+            const mini_os_uint8_t* stack_top = (const mini_os_uint8_t*)cur->stack_addr + cur->stack_size;
+
+            if (sp_ptr >= (const mini_os_uint8_t*)cur->stack_addr && sp_ptr < stack_top)
+                mini_os_port_smp_cache_evict(sp_ptr, (mini_os_size_t)(stack_top - sp_ptr));
+        }
+        if (cur->state == MINI_OS_THREAD_STATE_RUNNING)
+        {
+#if MINI_OS_SMP
+            if ((cur->cpu_affinity & (1u << core)) == 0u && (cur->cpu_affinity & MINI_OS_CPU_AFFINITY_ALL) != 0u)
+            {
+                mini_os_thread_t* evict = cur;
+                mini_os_uint32_t  dst_core = core;
+
+                /* Keep on_cpu == TRUE across lock swap so concurrent delete/suspend waits safely. */
+                mini_os_sched_lock_exit_core(core, irq_level);
+                irq_level = mini_os_sched_lock_enter_all();
+                if (evict->state == MINI_OS_THREAD_STATE_RUNNING &&
+                    (mini_os_uint32_t)evict->core_id == core &&
+                    (evict->cpu_affinity & (1u << core)) == 0u)
+                {
+                    evict->state = MINI_OS_THREAD_STATE_READY;
+                    MINI_OS_ATOMIC_STORE(&evict->on_cpu, MINI_OS_FALSE, MINI_OS_RELEASE);
+                    dst_core = mini_os_schedule_pick_core(evict->cpu_affinity,
+#if MINI_OS_THREAD_DEADLINE
+                                                          (mini_os_bool_t)(evict->sched_policy == MINI_OS_SCHED_DEADLINE), evict->dl_run_time, (mini_os_tick_t)evict->dl_period
+#else
+                                                          MINI_OS_FALSE, 0, 0
+#endif
+                    );
+                    if (dst_core != core && mini_os_schedule_migrate_locked(evict, dst_core, MINI_OS_FALSE) != MINI_OS_OK)
+                        dst_core = core;
+                }
+                else
+                {
+                    MINI_OS_ATOMIC_STORE(&evict->on_cpu, MINI_OS_FALSE, MINI_OS_RELEASE);
+                }
+                mini_os_sched_lock_exit_all(irq_level);
+                if (dst_core != core)
+                    mini_os_schedule_preempt_core(dst_core);
+                irq_level = mini_os_sched_lock_enter_core(core);
+                cpu = &g_cpu_sched[core];
+                cur = MINI_OS_NULL;
+            }
+            else
+#endif
+            {
+                cur->state = MINI_OS_THREAD_STATE_READY;
+            }
+        }
+        if (cur != MINI_OS_NULL)
+            MINI_OS_ATOMIC_STORE(&cur->on_cpu, MINI_OS_FALSE, MINI_OS_RELEASE);
     }
 
 #if MINI_OS_THREAD_DEADLINE
-    if (mini_os_list_is_empty(&s_dl_ready_list) == MINI_OS_FALSE)
+    if (mini_os_list_is_empty(&cpu->dl_ready_list) == MINI_OS_FALSE)
     {
-        next_node = s_dl_ready_list.next;
+        next_node = cpu->dl_ready_list.next;
     }
     else
 #endif
     {
-        mini_os_uint8_t old_priority = s_current_priority;
-        mini_os_uint8_t next_priority = mini_os_get_highest_priority();
+        mini_os_uint8_t old_priority = cpu->current_priority;
+        mini_os_uint8_t next_priority = mini_os_cpu_highest_priority(cpu);
 
         if (next_priority >= (mini_os_uint8_t)MINI_OS_PRIORITY)
+        {
+            mini_os_sched_lock_exit_core(core, irq_level);
             return MINI_OS_ERR_NODEV;
-        s_current_priority = next_priority;
+        }
+        cpu->current_priority = next_priority;
 
-        next_node = g_ready_running_list[next_priority].next;
+        next_node = cpu->ready_running_list[next_priority].next;
 
 #if MINI_OS_THREAD_EDF
         /* EDF heads never round-robin; only NORMAL peers rotate. */
@@ -227,26 +596,36 @@ mini_os_err_t mini_os_schedule_switch(void)
 #endif
         {
             /* Verify current->priority == next_priority because mutex PI can re-link
-             * the running thread into another bucket without updating s_current_priority. */
-            if (mini_os_current_thread != MINI_OS_NULL && next_priority == old_priority && mini_os_current_thread->priority == next_priority && mini_os_current_thread->state == MINI_OS_THREAD_STATE_READY && mini_os_current_thread->list_node.next != &mini_os_current_thread->list_node)
+             * the running thread into another bucket without updating cpu->current_priority. */
+            if (cur != MINI_OS_NULL && next_priority == old_priority && cur->priority == next_priority && cur->state == MINI_OS_THREAD_STATE_READY && cur->list_node.next != &cur->list_node)
             {
-                next_node = mini_os_current_thread->list_node.next;
-                if (next_node == &g_ready_running_list[next_priority])
+                next_node = cur->list_node.next;
+                if (next_node == &cpu->ready_running_list[next_priority])
                     next_node = next_node->next; /* wrap past sentinel */
             }
         }
     }
 
     next_thread = mini_os_container_of(next_node, mini_os_thread_t, list_node);
+    if (next_thread != cur && next_thread->sp != MINI_OS_NULL && next_thread->stack_addr != MINI_OS_NULL)
+    {
+        const mini_os_uint8_t* sp_ptr = (const mini_os_uint8_t*)next_thread->sp;
+        const mini_os_uint8_t* stack_top = (const mini_os_uint8_t*)next_thread->stack_addr + next_thread->stack_size;
+
+        if (sp_ptr >= (const mini_os_uint8_t*)next_thread->stack_addr && sp_ptr < stack_top)
+            mini_os_port_smp_cache_sync(sp_ptr, (mini_os_size_t)(stack_top - sp_ptr), MINI_OS_FALSE);
+    }
 #if MINI_OS_TIME_SLICE
-    if (next_thread != mini_os_current_thread && next_thread->init_tick_num > 0 && next_thread->remain_tick == 0)
+    if (next_thread != cur && next_thread->init_tick_num > 0 && next_thread->remain_tick == 0)
         next_thread->remain_tick = next_thread->init_tick_num;
 #endif
     next_thread->state = MINI_OS_THREAD_STATE_RUNNING;
+    MINI_OS_ATOMIC_STORE(&next_thread->on_cpu, MINI_OS_TRUE, MINI_OS_RELEASE);
     mini_os_current_thread = next_thread;
 #if MINI_OS_MPU
     mini_os_mpu_switch_thread(next_thread);
 #endif
+    mini_os_sched_lock_exit_core(core, irq_level);
     return MINI_OS_OK;
 }
 
@@ -259,42 +638,61 @@ mini_os_err_t mini_os_schedule_yield(void)
     return MINI_OS_OK;
 }
 
-mini_os_err_t mini_os_schedule_yield_isr(void)
+void mini_os_schedule_preempt_core(mini_os_uint32_t core_id)
 {
-    mini_os_irq_t irq_level = mini_os_irq_save();
+    mini_os_irq_t        irq_level;
+    mini_os_cpu_sched_t* cpu;
+    mini_os_thread_t*    cur;
 
-    if (mini_os_current_thread != MINI_OS_NULL)
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return;
+
+    irq_level = mini_os_sched_lock_enter_core(core_id);
+    cpu = &g_cpu_sched[core_id];
+    cur = mini_os_current_threads[core_id];
+
+    if (cur != MINI_OS_NULL)
     {
         mini_os_bool_t preempt = MINI_OS_FALSE;
 
 #if MINI_OS_THREAD_DEADLINE
-        if (mini_os_list_is_empty(&s_dl_ready_list) == MINI_OS_FALSE)
+        if (mini_os_list_is_empty(&cpu->dl_ready_list) == MINI_OS_FALSE)
         {
-            if (s_dl_ready_list.next != &mini_os_current_thread->list_node)
+            if (cpu->dl_ready_list.next != &cur->list_node)
                 preempt = MINI_OS_TRUE;
         }
         else
 #endif
         {
-            mini_os_uint8_t highest = mini_os_get_highest_priority();
+            mini_os_uint8_t highest = mini_os_cpu_highest_priority(cpu);
 
-            if (highest < mini_os_current_thread->priority)
+            if (highest < cur->priority)
                 preempt = MINI_OS_TRUE;
 #if MINI_OS_THREAD_EDF
-            else if (highest == mini_os_current_thread->priority && highest < (mini_os_uint8_t)MINI_OS_PRIORITY)
+            else if (highest == cur->priority && highest < (mini_os_uint8_t)MINI_OS_PRIORITY)
             {
                 /* Same-priority EDF head has an earlier deadline than the running thread. */
-                mini_os_list_t* head = g_ready_running_list[highest].next;
+                mini_os_list_t* head = cpu->ready_running_list[highest].next;
 
-                if (head != &g_ready_running_list[highest] && head != &mini_os_current_thread->list_node && mini_os_container_of(head, mini_os_thread_t, list_node)->sched_policy == MINI_OS_SCHED_EDF)
+                if (head != &cpu->ready_running_list[highest] && head != &cur->list_node && mini_os_container_of(head, mini_os_thread_t, list_node)->sched_policy == MINI_OS_SCHED_EDF)
                     preempt = MINI_OS_TRUE;
             }
 #endif
         }
         if (preempt == MINI_OS_TRUE)
-            mini_os_yield_trigger();
+        {
+            if (core_id == mini_os_cpu_id())
+                mini_os_yield_trigger();
+            else
+                mini_os_port_ipi_yield(core_id);
+        }
     }
-    mini_os_irq_restore(irq_level);
+    mini_os_sched_lock_exit_core(core_id, irq_level);
+}
+
+mini_os_err_t mini_os_schedule_yield_isr(void)
+{
+    mini_os_schedule_preempt_core(mini_os_cpu_id());
     return MINI_OS_OK;
 }
 
@@ -305,12 +703,64 @@ mini_os_err_t mini_os_schedule_preempt(void)
     return MINI_OS_OK;
 }
 
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+/* Insert @p thread into @p head in ascending effective-deadline order (FIFO on ties),
+ * taking an O(1) head fast path when empty, when the head is NORMAL, or when @p thread
+ * has a strictly earlier deadline than the current head. */
+static void mini_os_deadline_list_insert(mini_os_list_t* head, mini_os_thread_t* thread, mini_os_bool_t stop_at_normal)
+{
+    mini_os_list_t* node = head->next;
+    mini_os_tick_t  new_dl;
+
+    if (node == head)
+    {
+        (void)mini_os_list_add(head, head, &thread->list_node);
+        return;
+    }
+
+    {
+        mini_os_thread_t* first = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+        if (stop_at_normal != MINI_OS_FALSE && first->sched_policy == MINI_OS_SCHED_NORMAL)
+        {
+            (void)mini_os_list_add(node, head, &thread->list_node);
+            return;
+        }
+        new_dl = mini_os_thread_effective_deadline(thread);
+        if (mini_os_deadline_before(new_dl, mini_os_thread_effective_deadline(first)) == MINI_OS_TRUE)
+        {
+            (void)mini_os_list_add(node, head, &thread->list_node);
+            return;
+        }
+    }
+
+    for (node = node->next; node != head; node = node->next)
+    {
+        mini_os_thread_t* ready = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+        if (stop_at_normal != MINI_OS_FALSE && ready->sched_policy == MINI_OS_SCHED_NORMAL)
+            break;
+        if (mini_os_deadline_before(new_dl, mini_os_thread_effective_deadline(ready)) == MINI_OS_TRUE)
+            break;
+    }
+    (void)mini_os_list_add(node, node->prev, &thread->list_node);
+}
+#endif /* MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE */
+
 mini_os_err_t mini_os_add_thread_to_ready_running_list(mini_os_thread_t* thread)
 {
+    mini_os_cpu_sched_t* cpu;
+    mini_os_uint32_t     core;
+    mini_os_irq_t        irq_level;
+
     if (!thread || thread->state == MINI_OS_THREAD_STATE_READY || thread->state == MINI_OS_THREAD_STATE_RUNNING || thread->priority >= MINI_OS_PRIORITY)
         return MINI_OS_ERR_INVAL;
-    mini_os_irq_t irq_level = mini_os_irq_save();
+    core = (mini_os_uint32_t)thread->core_id;
+    irq_level = mini_os_sched_lock_enter_core(core);
+    cpu = mini_os_cpu_sched_of(thread);
     thread->state = MINI_OS_THREAD_STATE_READY;
+    if (thread->priority < (mini_os_uint8_t)(MINI_OS_PRIORITY - 1))
+        cpu->runnable_count++;
 #if MINI_OS_THREAD_DEADLINE
     if (mini_os_dl_scheduled(thread) != MINI_OS_FALSE)
     {
@@ -324,47 +774,43 @@ mini_os_err_t mini_os_add_thread_to_ready_running_list(mini_os_thread_t* thread)
                 mini_os_dl_new_job(thread, g_global_tick);
             }
         }
-        mini_os_dl_list_insert(thread);
+        mini_os_dl_list_insert(cpu, thread);
         if (thread->sched_policy == MINI_OS_SCHED_DEADLINE)
-            s_dl_running_bw += mini_os_dl_bw_of(thread->dl_run_time, (mini_os_tick_t)thread->dl_period);
+            cpu->dl_running_bw += mini_os_dl_bw_of(thread->dl_run_time, (mini_os_tick_t)thread->dl_period);
     }
     else
 #endif /* MINI_OS_THREAD_DEADLINE */
 #if MINI_OS_THREAD_EDF
-        if (thread->sched_policy == MINI_OS_SCHED_EDF)
+    if (thread->sched_policy == MINI_OS_SCHED_EDF)
     {
-        /* Queue EDF threads by effective deadline ahead of all NORMAL peers (FIFO on ties). */
-        mini_os_list_t* head = &g_ready_running_list[thread->priority];
-        mini_os_list_t* node;
-
-        for (node = head->next; node != head; node = node->next)
-        {
-            mini_os_thread_t* ready = mini_os_container_of(node, mini_os_thread_t, list_node);
-
-            if (ready->sched_policy == MINI_OS_SCHED_NORMAL)
-                break;
-            if (mini_os_deadline_before(mini_os_thread_effective_deadline(thread), mini_os_thread_effective_deadline(ready)) == MINI_OS_TRUE)
-                break;
-        }
-        (void)mini_os_list_add(node, node->prev, &thread->list_node);
-        g_priority |= (1u << thread->priority);
+        /* Queue EDF threads by effective deadline ahead of all NORMAL peers (O(1) fast path when head). */
+        mini_os_deadline_list_insert(&cpu->ready_running_list[thread->priority], thread, MINI_OS_TRUE);
+        cpu->priority |= (1u << thread->priority);
     }
     else
 #endif /* MINI_OS_THREAD_EDF */
     {
-        (void)mini_os_list_tail(&thread->list_node, &g_ready_running_list[thread->priority]);
-        g_priority |= (1u << thread->priority);
+        (void)mini_os_list_tail(&thread->list_node, &cpu->ready_running_list[thread->priority]);
+        cpu->priority |= (1u << thread->priority);
     }
-    mini_os_irq_restore(irq_level);
+    mini_os_sched_lock_exit_core(core, irq_level);
     return MINI_OS_OK;
 }
 
 mini_os_err_t mini_os_remove_thread_from_ready_running_list(mini_os_thread_t* thread)
 {
+    mini_os_cpu_sched_t* cpu;
+    mini_os_uint32_t     core;
+    mini_os_irq_t        irq_level;
+
     if (!thread || (thread->state != MINI_OS_THREAD_STATE_READY && thread->state != MINI_OS_THREAD_STATE_RUNNING) || thread->priority >= MINI_OS_PRIORITY)
         return MINI_OS_ERR_INVAL;
 
-    mini_os_irq_t irq_level = mini_os_irq_save();
+    core = (mini_os_uint32_t)thread->core_id;
+    irq_level = mini_os_sched_lock_enter_core(core);
+    cpu = mini_os_cpu_sched_of(thread);
+    if (thread->priority < (mini_os_uint8_t)(MINI_OS_PRIORITY - 1) && cpu->runnable_count > 0u)
+        cpu->runnable_count--;
 
     mini_os_list_remove(&thread->list_node);
 
@@ -375,50 +821,185 @@ mini_os_err_t mini_os_remove_thread_from_ready_running_list(mini_os_thread_t* th
         {
             mini_os_uint64_t bw = mini_os_dl_bw_of(thread->dl_run_time, (mini_os_tick_t)thread->dl_period);
 
-            s_dl_running_bw = (s_dl_running_bw >= bw) ? (s_dl_running_bw - bw) : 0u;
+            cpu->dl_running_bw = (cpu->dl_running_bw >= bw) ? (cpu->dl_running_bw - bw) : 0u;
         }
-        mini_os_irq_restore(irq_level);
+        mini_os_sched_lock_exit_core(core, irq_level);
         return MINI_OS_OK;
     }
 #endif
-    if (mini_os_list_is_empty(&g_ready_running_list[thread->priority]))
-        g_priority &= ~(1u << thread->priority);
+    if (mini_os_list_is_empty(&cpu->ready_running_list[thread->priority]))
+        cpu->priority &= ~(1u << thread->priority);
 
-    mini_os_irq_restore(irq_level);
+    mini_os_sched_lock_exit_core(core, irq_level);
+    return MINI_OS_OK;
+}
+
+mini_os_uint32_t mini_os_schedule_pick_core(mini_os_uint32_t cpu_mask, mini_os_bool_t is_dl, mini_os_tick_t runtime, mini_os_tick_t period)
+{
+#if MINI_OS_SMP
+    mini_os_uint32_t valid_mask = cpu_mask & MINI_OS_CPU_AFFINITY_ALL;
+    mini_os_uint32_t online_mask = mini_os_smp_online_mask();
+    mini_os_irq_t    irq;
+    mini_os_uint32_t best_core;
+    mini_os_uint32_t c;
+#if MINI_OS_THREAD_DEADLINE
+    mini_os_uint64_t add_bw = (is_dl != MINI_OS_FALSE && period > 0) ? mini_os_dl_bw_of(runtime, period) : 0u;
+#else
+    (void)is_dl;
+    (void)runtime;
+    (void)period;
+#endif
+
+    if (valid_mask == 0u)
+        return mini_os_cpu_id();
+    if ((valid_mask & online_mask) != 0u)
+        valid_mask &= online_mask;
+    best_core = (mini_os_uint32_t)MINI_OS_CTZ(valid_mask);
+
+    irq = mini_os_sched_lock_enter_all();
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
+    {
+        if ((valid_mask & (1u << c)) == 0u)
+            continue;
+#if MINI_OS_THREAD_DEADLINE
+        if (is_dl != MINI_OS_FALSE)
+        {
+            if (g_cpu_sched[c].dl_this_bw + add_bw > (mini_os_uint64_t)MINI_OS_DL_BW_MAX)
+                continue;
+            if ((g_cpu_sched[best_core].dl_this_bw + add_bw > (mini_os_uint64_t)MINI_OS_DL_BW_MAX) ||
+                g_cpu_sched[c].dl_this_bw < g_cpu_sched[best_core].dl_this_bw ||
+                (g_cpu_sched[c].dl_this_bw == g_cpu_sched[best_core].dl_this_bw && g_cpu_sched[c].runnable_count < g_cpu_sched[best_core].runnable_count))
+                best_core = c;
+        }
+        else
+#endif
+        {
+            if (g_cpu_sched[c].runnable_count < g_cpu_sched[best_core].runnable_count)
+                best_core = c;
+        }
+    }
+    mini_os_sched_lock_exit_all(irq);
+    return best_core;
+#else
+    (void)cpu_mask;
+    (void)is_dl;
+    (void)runtime;
+    (void)period;
+    return 0u;
+#endif
+}
+
+/* Move an off-CPU thread from its owning core to @p dst_core (updates ready list, DL bw/all_list, and cooldown). */
+mini_os_err_t mini_os_schedule_migrate_locked(mini_os_thread_t* thread, mini_os_uint32_t dst_core, mini_os_bool_t stamp_cooldown)
+{
+    mini_os_uint32_t     src_core;
+    mini_os_cpu_sched_t* src_cpu;
+    mini_os_cpu_sched_t* dst_cpu;
+    mini_os_bool_t       was_ready;
+#if MINI_OS_THREAD_DEADLINE
+    mini_os_uint64_t     task_bw = 0u;
+#endif
+
+    if (thread == MINI_OS_NULL || dst_core >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_ERR_INVAL;
+    src_core = (mini_os_uint32_t)thread->core_id;
+    if (src_core >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_ERR_INVAL;
+    if (src_core == dst_core)
+        return MINI_OS_OK;
+    if (thread->on_cpu != MINI_OS_FALSE || thread->state == MINI_OS_THREAD_STATE_RUNNING)
+        return MINI_OS_ERR_BUSY;
+
+    src_cpu = &g_cpu_sched[src_core];
+    dst_cpu = &g_cpu_sched[dst_core];
+    (void)src_cpu;
+    (void)dst_cpu;
+    was_ready = (mini_os_bool_t)(thread->state == MINI_OS_THREAD_STATE_READY);
+
+#if MINI_OS_THREAD_DEADLINE
+    if (thread->sched_policy == MINI_OS_SCHED_DEADLINE)
+    {
+        task_bw = mini_os_dl_bw_of(thread->dl_run_time, (mini_os_tick_t)thread->dl_period);
+        if (dst_cpu->dl_this_bw + task_bw > (mini_os_uint64_t)MINI_OS_DL_BW_MAX)
+            return MINI_OS_ERR_BUSY;
+    }
+#endif
+    if (was_ready != MINI_OS_FALSE)
+    {
+        (void)mini_os_remove_thread_from_ready_running_list(thread);
+        /* Clear READY transiently so mini_os_add_thread_to_ready_running_list accepts dst_core. */
+        thread->state = MINI_OS_THREAD_STATE_SUSPENDED;
+    }
+#if MINI_OS_THREAD_DEADLINE
+    if (thread->sched_policy == MINI_OS_SCHED_DEADLINE)
+    {
+        src_cpu->dl_this_bw = (src_cpu->dl_this_bw >= task_bw) ? (src_cpu->dl_this_bw - task_bw) : 0u;
+        dst_cpu->dl_this_bw += task_bw;
+        mini_os_list_remove(&thread->dl_all_node);
+        mini_os_list_tail(&thread->dl_all_node, &dst_cpu->dl_all_list);
+    }
+#endif
+    thread->core_id = (mini_os_uint8_t)dst_core;
+    if (was_ready != MINI_OS_FALSE)
+        (void)mini_os_add_thread_to_ready_running_list(thread);
+
+#if MINI_OS_SMP
+    if (stamp_cooldown != MINI_OS_FALSE)
+    {
+        thread->last_migrate_tick = g_global_tick;
+        thread->has_migrated = MINI_OS_TRUE;
+    }
+    if (thread->sp != MINI_OS_NULL && thread->stack_addr != MINI_OS_NULL)
+    {
+        const mini_os_uint8_t* sp_ptr = (const mini_os_uint8_t*)thread->sp;
+        const mini_os_uint8_t* stack_top = (const mini_os_uint8_t*)thread->stack_addr + thread->stack_size;
+
+        if (sp_ptr >= (const mini_os_uint8_t*)thread->stack_addr && sp_ptr < stack_top)
+            mini_os_port_smp_cache_sync(sp_ptr, (mini_os_size_t)(stack_top - sp_ptr), MINI_OS_TRUE);
+    }
+    mini_os_port_smp_cache_sync(thread, sizeof(*thread), MINI_OS_TRUE);
+#else
+    (void)stamp_cooldown;
+#endif
     return MINI_OS_OK;
 }
 
 mini_os_err_t mini_os_wheel_remove(mini_os_thread_t* thread)
 {
+    mini_os_uint32_t core;
+    mini_os_irq_t    irq_level;
+
     if (!thread || thread->state != MINI_OS_THREAD_STATE_BLOCKED)
         return MINI_OS_ERR_INVAL;
 
-    mini_os_irq_t irq_level = mini_os_irq_save();
+    core = (mini_os_uint32_t)thread->core_id;
+    irq_level = mini_os_sched_lock_enter_core(core);
 
 #if MINI_OS_TICK_WHEEL_OPT
-    mini_os_uint32_t s = thread->wheel_slot;
+    mini_os_cpu_sched_t* cpu = mini_os_cpu_sched_of(thread);
+    mini_os_uint32_t     s = thread->wheel_slot;
 
     mini_os_list_remove(&thread->list_node);
     if (s < (mini_os_uint32_t)MINI_OS_TICK_WHEEL)
     {
-        if (mini_os_list_is_empty(&s_wheel[s]))
+        if (mini_os_list_is_empty(&cpu->wheel[s]))
         {
-            s_wheel_bitmap &= ~(1u << s);
-            if (s_wheel_bitmap == 0u)
+            cpu->wheel_bitmap &= ~(1u << s);
+            if (cpu->wheel_bitmap == 0u)
             {
-                s_wheel_nearest_valid = MINI_OS_FALSE;
-                s_wheel_nearest_dirty = MINI_OS_FALSE;
+                cpu->wheel_nearest_valid = MINI_OS_FALSE;
+                cpu->wheel_nearest_dirty = MINI_OS_FALSE;
             }
-            else if (s_wheel_nearest_valid != MINI_OS_FALSE && thread->expire_tick == s_wheel_nearest_expire)
+            else if (cpu->wheel_nearest_valid != MINI_OS_FALSE && thread->expire_tick == cpu->wheel_nearest_expire)
             {
-                s_wheel_nearest_dirty = MINI_OS_TRUE;
+                cpu->wheel_nearest_dirty = MINI_OS_TRUE;
             }
         }
         else
         {
-            s_wheel_min_expire[s] = mini_os_container_of(s_wheel[s].next, mini_os_thread_t, list_node)->expire_tick;
-            if (s_wheel_nearest_valid != MINI_OS_FALSE && thread->expire_tick == s_wheel_nearest_expire)
-                s_wheel_nearest_dirty = MINI_OS_TRUE;
+            cpu->wheel_min_expire[s] = mini_os_container_of(cpu->wheel[s].next, mini_os_thread_t, list_node)->expire_tick;
+            if (cpu->wheel_nearest_valid != MINI_OS_FALSE && thread->expire_tick == cpu->wheel_nearest_expire)
+                cpu->wheel_nearest_dirty = MINI_OS_TRUE;
         }
     }
     thread->expire_tick = 0u;
@@ -429,23 +1010,15 @@ mini_os_err_t mini_os_wheel_remove(mini_os_thread_t* thread)
     thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
 #endif
 
-    mini_os_irq_restore(irq_level);
+    mini_os_sched_lock_exit_core(core, irq_level);
     return MINI_OS_OK;
 }
 
 #if MINI_OS_THREAD_DEADLINE
-/* Insert into s_dl_ready_list by effective deadline (FIFO on ties). Caller holds IRQ lock. */
-static void mini_os_dl_list_insert(mini_os_thread_t* thread)
+/* Insert into cpu->dl_ready_list by effective deadline (FIFO on ties). Caller holds IRQ lock. */
+static void mini_os_dl_list_insert(mini_os_cpu_sched_t* cpu, mini_os_thread_t* thread)
 {
-    mini_os_list_t* node;
-
-    for (node = s_dl_ready_list.next; node != &s_dl_ready_list; node = node->next)
-    {
-        mini_os_thread_t* ready = mini_os_container_of(node, mini_os_thread_t, list_node);
-        if (mini_os_deadline_before(mini_os_thread_effective_deadline(thread), mini_os_thread_effective_deadline(ready)) == MINI_OS_TRUE)
-            break;
-    }
-    (void)mini_os_list_add(node, node->prev, &thread->list_node);
+    mini_os_deadline_list_insert(&cpu->dl_ready_list, thread, MINI_OS_FALSE);
 }
 
 /* Refill CBS budget and advance dl_deadline_time by whole periods past now. Caller holds IRQ lock. */
@@ -463,29 +1036,31 @@ static void mini_os_dl_new_job(mini_os_thread_t* thread, mini_os_uint32_t now)
 
 void mini_os_dl_all_list_add(mini_os_thread_t* thread)
 {
-    mini_os_irq_t irq = mini_os_irq_save();
+    mini_os_uint32_t core = (thread != MINI_OS_NULL) ? (mini_os_uint32_t)thread->core_id : 0u;
+    mini_os_irq_t    irq = mini_os_sched_lock_enter_core(core);
 
-    mini_os_list_tail(&thread->dl_all_node, &s_dl_all_list);
-    mini_os_irq_restore(irq);
+    mini_os_list_tail(&thread->dl_all_node, &mini_os_cpu_sched_of(thread)->dl_all_list);
+    mini_os_sched_lock_exit_core(core, irq);
 }
 
 void mini_os_dl_all_list_remove(mini_os_thread_t* thread)
 {
-    mini_os_irq_t irq = mini_os_irq_save();
+    mini_os_uint32_t core = (thread != MINI_OS_NULL) ? (mini_os_uint32_t)thread->core_id : 0u;
+    mini_os_irq_t    irq = mini_os_sched_lock_enter_core(core);
 
     mini_os_list_remove(&thread->dl_all_node);
-    mini_os_irq_restore(irq);
+    mini_os_sched_lock_exit_core(core, irq);
 }
 
-/* Sweep s_dl_all_list for expired own deadlines: report misses even for blocked tasks
- * (non-deferrable CBS) and re-sort only runnable ones in s_dl_ready_list. Caller holds IRQ lock. */
-static void mini_os_dl_replenish_due(void)
+/* Sweep cpu->dl_all_list for expired own deadlines: report misses even for blocked tasks
+ * (non-deferrable CBS) and re-sort only runnable ones in cpu->dl_ready_list. Caller holds IRQ lock. */
+static void mini_os_dl_replenish_due(mini_os_cpu_sched_t* cpu)
 {
     mini_os_uint32_t now = g_global_tick;
     mini_os_list_t*  node;
     mini_os_list_t*  next;
 
-    for (node = s_dl_all_list.next; node != &s_dl_all_list; node = next)
+    for (node = cpu->dl_all_list.next; node != &cpu->dl_all_list; node = next)
     {
         mini_os_thread_t* thread  = mini_os_container_of(node, mini_os_thread_t, dl_all_node);
         mini_os_bool_t    on_ready;
@@ -504,7 +1079,7 @@ static void mini_os_dl_replenish_due(void)
             mini_os_list_remove(&thread->list_node);
         mini_os_dl_new_job(thread, now);
         if (on_ready != MINI_OS_FALSE)
-            mini_os_dl_list_insert(thread);
+            mini_os_dl_list_insert(cpu, thread);
     }
 }
 
@@ -525,16 +1100,16 @@ static void mini_os_dl_throttle(mini_os_thread_t* thread)
 
 /* Charge running DL task at GRUB rate (running_bw / this_bw) in 1/2^20 sub-ticks
  * so blocked DL bandwidth is reclaimed proportionally. Caller holds IRQ lock. */
-static void mini_os_dl_tick_decrement(mini_os_thread_t* current)
+static void mini_os_dl_tick_decrement(mini_os_cpu_sched_t* cpu, mini_os_thread_t* current)
 {
     mini_os_uint64_t delta;
 
-    if (s_dl_this_bw == 0u)
+    if (cpu->dl_this_bw == 0u)
         return;
     if (current == MINI_OS_NULL || current->sched_policy != MINI_OS_SCHED_DEADLINE || current->dl_throttled == MINI_OS_TRUE)
         return;
 
-    delta = (s_dl_running_bw * (mini_os_uint64_t)MINI_OS_DL_BW_SCALE) / s_dl_this_bw;
+    delta = (cpu->dl_running_bw * (mini_os_uint64_t)MINI_OS_DL_BW_SCALE) / cpu->dl_this_bw;
     if (delta == 0u)
         delta = 1u;
 
@@ -554,6 +1129,7 @@ static void mini_os_dl_tick_decrement(mini_os_thread_t* current)
 mini_os_err_t mini_os_deadline_job_finish(void)
 {
     mini_os_thread_t* current = mini_os_current_thread;
+    mini_os_uint32_t  core;
     mini_os_uint32_t  remain;
     mini_os_bool_t    late;
     mini_os_irq_t     irq;
@@ -561,114 +1137,196 @@ mini_os_err_t mini_os_deadline_job_finish(void)
     if (current == MINI_OS_NULL || current->sched_policy != MINI_OS_SCHED_DEADLINE)
         return MINI_OS_ERR_INVAL;
 
-    irq = mini_os_irq_save();
+    core = mini_os_cpu_id();
+    irq = mini_os_sched_lock_enter_core(core);
     late = (mini_os_tick_until((mini_os_tick_t)current->dl_deadline_time) == 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
     current->dl_job_done = MINI_OS_TRUE;
-    mini_os_irq_restore(irq);
+    mini_os_sched_lock_exit_core(core, irq);
 
     mini_os_dl_report_finish(current);
     if (late == MINI_OS_TRUE)
     {
-        irq = mini_os_irq_save();
+        irq = mini_os_sched_lock_enter_core(core);
         mini_os_dl_report_miss(current);
-        mini_os_irq_restore(irq);
+        mini_os_sched_lock_exit_core(core, irq);
     }
 
-    irq = mini_os_irq_save();
+    irq = mini_os_sched_lock_enter_core(core);
     remain = mini_os_tick_until((mini_os_tick_t)current->dl_deadline_time);
     if (remain == 0u)
         remain = 1u;
     mini_os_remove_thread_from_ready_running_list(current);
     mini_os_wheel_insert(current, remain);
-    mini_os_irq_restore(irq);
+    mini_os_sched_lock_exit_core(core, irq);
     (void)mini_os_schedule_yield();
     return MINI_OS_OK;
 }
 #endif /* MINI_OS_THREAD_DEADLINE */
 
-#if MINI_OS_TICK_WHEEL_OPT
-/* Wake all due threads in one sorted prime-wheel slot (early-exits on first future node). Caller holds IRQ lock. */
-static void mini_os_wheel_process_slot(mini_os_uint32_t slot, mini_os_uint32_t now)
-{
-    mini_os_list_t*   head;
-    mini_os_thread_t* thread;
-
-    if ((s_wheel_bitmap & (1u << slot)) == 0u)
-        return;
-    if ((mini_os_int32_t)(s_wheel_min_expire[slot] - now) > 0)
-        return;
-
-    head = &s_wheel[slot];
-    while (mini_os_list_is_empty(head) == MINI_OS_FALSE)
-    {
-        thread = mini_os_container_of(head->next, mini_os_thread_t, list_node);
-        if ((mini_os_int32_t)(thread->expire_tick - now) > 0)
-        {
-            s_wheel_min_expire[slot] = thread->expire_tick;
-            break;
-        }
-
-        mini_os_list_remove(&thread->list_node);
-        thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
-        if (s_wheel_nearest_valid != MINI_OS_FALSE && thread->expire_tick == s_wheel_nearest_expire)
-            s_wheel_nearest_dirty = MINI_OS_TRUE;
-        thread->expire_tick = 0u;
-
-        if (mini_os_list_is_empty(head))
-        {
-            s_wheel_bitmap &= ~(1u << slot);
-            if (s_wheel_bitmap == 0u)
-            {
-                s_wheel_nearest_valid = MINI_OS_FALSE;
-                s_wheel_nearest_dirty = MINI_OS_FALSE;
-            }
-        }
-        else
-        {
-            s_wheel_min_expire[slot] = mini_os_container_of(head->next, mini_os_thread_t, list_node)->expire_tick;
-        }
+#if MINI_OS_SMP
+static void mini_os_smp_try_push_locked(mini_os_thread_t* thread);
+#endif
 
 #if MINI_OS_THREAD_DEADLINE
-        if (thread->sched_policy == MINI_OS_SCHED_DEADLINE && thread->dl_throttled == MINI_OS_TRUE)
-        {
-            if (thread->dl_job_done == MINI_OS_FALSE)
-                mini_os_dl_report_miss(thread);
-            mini_os_dl_new_job(thread, now);
-        }
+/* Callers holding appropriate sched lock run deadline miss/new-job update before waking. */
 #endif
-        if (thread->wait_list != MINI_OS_NULL)
-        {
-            mini_os_sync_wake_thread(thread, MINI_OS_FALSE);
-        }
-        else
-        {
-            mini_os_add_thread_to_ready_running_list(thread);
-        }
+static void mini_os_wheel_fire_expired_node_locked(mini_os_thread_t* thread, mini_os_uint32_t now)
+{
+#if MINI_OS_THREAD_DEADLINE
+    if (thread->sched_policy == MINI_OS_SCHED_DEADLINE && thread->dl_throttled == MINI_OS_TRUE)
+    {
+        if (thread->dl_job_done == MINI_OS_FALSE)
+            mini_os_dl_report_miss(thread);
+        mini_os_dl_new_job(thread, now);
+    }
+#else
+    (void)now;
+#endif
+    if (thread->wait_list != MINI_OS_NULL)
+    {
+        mini_os_sync_wake_thread(thread, MINI_OS_FALSE);
+    }
+    else
+    {
+#if MINI_OS_SMP
+        mini_os_smp_try_push_locked(thread);
+#endif
+        (void)mini_os_add_thread_to_ready_running_list(thread);
+#if MINI_OS_SMP
+        if ((mini_os_uint32_t)thread->core_id != mini_os_cpu_id())
+            mini_os_schedule_preempt_core((mini_os_uint32_t)thread->core_id);
+#endif
     }
 }
 
-static void mini_os_tick_decrement(void)
+#if MINI_OS_TICK_WHEEL_OPT
+/* Pop head node of cpu->wheel[slot] if expired <= now and matching optional wait-lock guard. */
+static mini_os_bool_t mini_os_wheel_pop_one_opt_locked(mini_os_cpu_sched_t* cpu, mini_os_uint32_t slot, mini_os_uint32_t now, mini_os_bool_t check_guard, mini_os_smp_lock_t* exp_wlock,
+                                                       mini_os_bool_t exp_mutex)
 {
-    s_current_slot = (s_current_slot + 1u == (mini_os_uint32_t)MINI_OS_TICK_WHEEL) ? 0u : (s_current_slot + 1u);
-    mini_os_wheel_process_slot(s_current_slot, g_global_tick);
+    mini_os_list_t*   head = &cpu->wheel[slot];
+    mini_os_thread_t* thread;
+
+    if (mini_os_list_is_empty(head) != MINI_OS_FALSE)
+        return MINI_OS_FALSE;
+    thread = mini_os_container_of(head->next, mini_os_thread_t, list_node);
+    if ((mini_os_int32_t)(thread->expire_tick - now) > 0)
+    {
+        cpu->wheel_min_expire[slot] = thread->expire_tick;
+        return MINI_OS_FALSE;
+    }
+    if (check_guard != MINI_OS_FALSE)
+    {
+#if MINI_OS_SMP
+        mini_os_smp_lock_t* wlock = (thread->wait_list != MINI_OS_NULL) ? thread->wait_lock : MINI_OS_NULL;
+        mini_os_bool_t      has_mutex = (mini_os_bool_t)(thread->wait_mutex != MINI_OS_NULL);
+
+        if (wlock != exp_wlock || has_mutex != exp_mutex)
+            return MINI_OS_FALSE;
+#else
+        (void)exp_wlock;
+        (void)exp_mutex;
+#endif
+    }
+
+    mini_os_list_remove(&thread->list_node);
+    thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
+    if (cpu->wheel_nearest_valid != MINI_OS_FALSE && thread->expire_tick == cpu->wheel_nearest_expire)
+        cpu->wheel_nearest_dirty = MINI_OS_TRUE;
+    thread->expire_tick = 0u;
+
+    if (mini_os_list_is_empty(head))
+    {
+        cpu->wheel_bitmap &= ~(1u << slot);
+        if (cpu->wheel_bitmap == 0u)
+        {
+            cpu->wheel_nearest_valid = MINI_OS_FALSE;
+            cpu->wheel_nearest_dirty = MINI_OS_FALSE;
+        }
+    }
+    else
+    {
+        cpu->wheel_min_expire[slot] = mini_os_container_of(head->next, mini_os_thread_t, list_node)->expire_tick;
+    }
+
+    mini_os_wheel_fire_expired_node_locked(thread, now);
+    return MINI_OS_TRUE;
 }
 
-/* Return ticks until earliest thread wakeup in s_wheel (MINI_OS_UINT32_MAX if empty). Caller holds IRQ lock. */
-static mini_os_uint32_t mini_os_wheel_next_expire_delta_locked(mini_os_uint32_t now)
+/* Process due threads in slot while upholding Level 2/3 -> Level 4 lock hierarchy (caller holds *sched_irq on core). */
+static void mini_os_wheel_process_slot_safe(mini_os_uint32_t core, mini_os_uint32_t slot, mini_os_uint32_t now, mini_os_irq_t* sched_irq)
 {
-    if (s_wheel_bitmap == 0u)
+    mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
+    mini_os_list_t*      head = &cpu->wheel[slot];
+
+    (void)sched_irq;
+    if ((cpu->wheel_bitmap & (1u << slot)) == 0u)
+        return;
+    if ((mini_os_int32_t)(cpu->wheel_min_expire[slot] - now) > 0)
+        return;
+
+    while (mini_os_list_is_empty(head) == MINI_OS_FALSE)
+    {
+        mini_os_thread_t* thread = mini_os_container_of(head->next, mini_os_thread_t, list_node);
+
+        if ((mini_os_int32_t)(thread->expire_tick - now) > 0)
+        {
+            cpu->wheel_min_expire[slot] = thread->expire_tick;
+            break;
+        }
+#if MINI_OS_SMP
+        if (thread->wait_list != MINI_OS_NULL || mini_os_smp_online_mask() > 1u)
+        {
+            mini_os_smp_lock_t* wlock = (thread->wait_list != MINI_OS_NULL) ? thread->wait_lock : MINI_OS_NULL;
+            mini_os_bool_t      has_mutex = (mini_os_bool_t)(thread->wait_list != MINI_OS_NULL && thread->wait_mutex != MINI_OS_NULL);
+            mini_os_irq_t       m_irq = 0;
+            mini_os_irq_t       w_irq = 0;
+            mini_os_irq_t       a_irq;
+
+            mini_os_sched_lock_exit_core(core, *sched_irq);
+            if (has_mutex != MINI_OS_FALSE)
+                m_irq = mini_os_mutex_lock_enter();
+            if (wlock != MINI_OS_NULL)
+                w_irq = mini_os_lock_enter(wlock);
+            a_irq = mini_os_sched_lock_enter_all();
+            (void)mini_os_wheel_pop_one_opt_locked(cpu, slot, now, MINI_OS_TRUE, wlock, has_mutex);
+            mini_os_sched_lock_exit_all(a_irq);
+            if (wlock != MINI_OS_NULL)
+                mini_os_lock_exit(wlock, w_irq);
+            if (has_mutex != MINI_OS_FALSE)
+                mini_os_mutex_lock_exit(m_irq);
+            *sched_irq = mini_os_sched_lock_enter_core(core);
+            continue;
+        }
+#endif
+        (void)mini_os_wheel_pop_one_opt_locked(cpu, slot, now, MINI_OS_FALSE, MINI_OS_NULL, MINI_OS_FALSE);
+    }
+}
+
+static void mini_os_tick_decrement_safe(mini_os_uint32_t core, mini_os_irq_t* sched_irq)
+{
+    mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
+
+    cpu->current_slot = (cpu->current_slot + 1u == (mini_os_uint32_t)MINI_OS_TICK_WHEEL) ? 0u : (cpu->current_slot + 1u);
+    mini_os_wheel_process_slot_safe(core, cpu->current_slot, MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE), sched_irq);
+}
+
+/* Return ticks until earliest thread wakeup in cpu->wheel (MINI_OS_UINT32_MAX if empty). Caller holds core sched lock. */
+static mini_os_uint32_t mini_os_wheel_next_expire_delta_locked(mini_os_cpu_sched_t* cpu, mini_os_uint32_t now)
+{
+    if (cpu->wheel_bitmap == 0u)
         return MINI_OS_UINT32_MAX;
 
-    if (s_wheel_nearest_valid == MINI_OS_FALSE || s_wheel_nearest_dirty != MINI_OS_FALSE)
+    if (cpu->wheel_nearest_valid == MINI_OS_FALSE || cpu->wheel_nearest_dirty != MINI_OS_FALSE)
     {
-        mini_os_uint32_t bm = s_wheel_bitmap;
+        mini_os_uint32_t bm = cpu->wheel_bitmap;
         mini_os_uint32_t best = 0u;
         mini_os_bool_t   first = MINI_OS_TRUE;
 
         while (bm != 0u)
         {
             mini_os_uint32_t s = (mini_os_uint32_t)MINI_OS_CTZ(bm);
-            mini_os_uint32_t smin = s_wheel_min_expire[s];
+            mini_os_uint32_t smin = cpu->wheel_min_expire[s];
 
             bm &= (bm - 1u);
             if (first != MINI_OS_FALSE || (mini_os_int32_t)(smin - best) < 0)
@@ -677,57 +1335,117 @@ static mini_os_uint32_t mini_os_wheel_next_expire_delta_locked(mini_os_uint32_t 
                 first = MINI_OS_FALSE;
             }
         }
-        s_wheel_nearest_expire = best;
-        s_wheel_nearest_valid = MINI_OS_TRUE;
-        s_wheel_nearest_dirty = MINI_OS_FALSE;
+        cpu->wheel_nearest_expire = best;
+        cpu->wheel_nearest_valid = MINI_OS_TRUE;
+        cpu->wheel_nearest_dirty = MINI_OS_FALSE;
     }
 
-    if ((mini_os_int32_t)(s_wheel_nearest_expire - now) <= 0)
+    if ((mini_os_int32_t)(cpu->wheel_nearest_expire - now) <= 0)
         return 0u;
-    return s_wheel_nearest_expire - now;
+    return cpu->wheel_nearest_expire - now;
 }
 #else
-/* Advance thread time wheel one slot and wake expired delays/throttles/sync timeouts. Caller holds IRQ lock. */
-static void mini_os_tick_decrement(void)
+static mini_os_bool_t mini_os_wheel_pop_one_classic_locked(mini_os_cpu_sched_t* cpu, mini_os_uint32_t slot, mini_os_uint32_t now, mini_os_bool_t check_guard, mini_os_smp_lock_t* exp_wlock,
+                                                           mini_os_bool_t exp_mutex)
 {
-    mini_os_list_t *  node, *next;
-    mini_os_thread_t* thread;
-    s_current_slot = (s_current_slot + 1) & MINI_OS_TICK_WHEEL_MASK;
+    mini_os_list_t* node;
 
-    for (node = s_wheel[s_current_slot].next; node != &s_wheel[s_current_slot]; node = next)
+    for (node = cpu->wheel[slot].next; node != &cpu->wheel[slot]; node = node->next)
     {
-        next = node->next;
-        thread = mini_os_container_of(node, mini_os_thread_t, list_node);
-        if (thread->round > 0)
-        {
-            thread->round--;
-            continue;
-        }
+        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, list_node);
 
+        if (thread->round > 0)
+            continue;
+        if (check_guard != MINI_OS_FALSE)
+        {
+#if MINI_OS_SMP
+            mini_os_smp_lock_t* wlock = (thread->wait_list != MINI_OS_NULL) ? thread->wait_lock : MINI_OS_NULL;
+            mini_os_bool_t      has_mutex = (mini_os_bool_t)(thread->wait_list != MINI_OS_NULL && thread->wait_mutex != MINI_OS_NULL);
+
+            if (wlock != exp_wlock || has_mutex != exp_mutex)
+                continue;
+#else
+            (void)exp_wlock;
+            (void)exp_mutex;
+#endif
+        }
         mini_os_list_remove(&thread->list_node);
         thread->wheel_slot = (mini_os_uint8_t)MINI_OS_TICK_WHEEL;
-#if MINI_OS_THREAD_DEADLINE
-        if (thread->sched_policy == MINI_OS_SCHED_DEADLINE && thread->dl_throttled == MINI_OS_TRUE)
+        mini_os_wheel_fire_expired_node_locked(thread, now);
+        return MINI_OS_TRUE;
+    }
+    return MINI_OS_FALSE;
+}
+
+/* Advance classic wheel one slot, draining due round==0 waiters lock-safely before decrementing remaining rounds. */
+static void mini_os_tick_decrement_safe(mini_os_uint32_t core, mini_os_irq_t* sched_irq)
+{
+    mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
+    mini_os_uint32_t     slot;
+    mini_os_uint32_t     now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
+    mini_os_list_t*      node;
+
+    (void)sched_irq;
+    cpu->current_slot = (cpu->current_slot + 1u) & MINI_OS_TICK_WHEEL_MASK;
+    slot = cpu->current_slot;
+
+    for (;;)
+    {
+        mini_os_thread_t* due = MINI_OS_NULL;
+
+        for (node = cpu->wheel[slot].next; node != &cpu->wheel[slot]; node = node->next)
         {
-            if (thread->dl_job_done == MINI_OS_FALSE)
-                mini_os_dl_report_miss(thread);
-            mini_os_dl_new_job(thread, g_global_tick);
+            mini_os_thread_t* cand = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+            if (cand->round == 0)
+            {
+                due = cand;
+                break;
+            }
+        }
+        if (due == MINI_OS_NULL)
+            break;
+#if MINI_OS_SMP
+        if (due->wait_list != MINI_OS_NULL || mini_os_smp_online_mask() > 1u)
+        {
+            mini_os_smp_lock_t* wlock = (due->wait_list != MINI_OS_NULL) ? due->wait_lock : MINI_OS_NULL;
+            mini_os_bool_t      has_mutex = (mini_os_bool_t)(due->wait_list != MINI_OS_NULL && due->wait_mutex != MINI_OS_NULL);
+            mini_os_irq_t       m_irq = 0;
+            mini_os_irq_t       w_irq = 0;
+            mini_os_irq_t       a_irq;
+
+            mini_os_sched_lock_exit_core(core, *sched_irq);
+            if (has_mutex != MINI_OS_FALSE)
+                m_irq = mini_os_mutex_lock_enter();
+            if (wlock != MINI_OS_NULL)
+                w_irq = mini_os_lock_enter(wlock);
+            a_irq = mini_os_sched_lock_enter_all();
+            (void)mini_os_wheel_pop_one_classic_locked(cpu, slot, now, MINI_OS_TRUE, wlock, has_mutex);
+            mini_os_sched_lock_exit_all(a_irq);
+            if (wlock != MINI_OS_NULL)
+                mini_os_lock_exit(wlock, w_irq);
+            if (has_mutex != MINI_OS_FALSE)
+                mini_os_mutex_lock_exit(m_irq);
+            *sched_irq = mini_os_sched_lock_enter_core(core);
+            continue;
         }
 #endif
-        if (thread->wait_list != MINI_OS_NULL)
-        {
-            mini_os_sync_wake_thread(thread, MINI_OS_FALSE);
-        }
-        else
-        {
-            mini_os_add_thread_to_ready_running_list(thread);
-        }
+        (void)mini_os_wheel_pop_one_classic_locked(cpu, slot, now, MINI_OS_FALSE, MINI_OS_NULL, MINI_OS_FALSE);
+    }
+
+    for (node = cpu->wheel[slot].next; node != &cpu->wheel[slot]; node = node->next)
+    {
+        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+        if (thread->round > 0)
+            thread->round--;
     }
 }
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 
 mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ticks)
 {
+    mini_os_cpu_sched_t* cpu;
 #if MINI_OS_TICK_WHEEL_OPT
     mini_os_uint32_t slot;
     mini_os_uint32_t expire;
@@ -736,24 +1454,25 @@ mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ti
     if (thread == MINI_OS_NULL || ticks == 0u)
         return MINI_OS_ERR_INVAL;
 
-    slot = mini_os_wheel_mod31(s_current_slot + ticks);
+    cpu = mini_os_cpu_sched_of(thread);
+    slot = mini_os_wheel_mod31(cpu->current_slot + ticks);
     expire = g_global_tick + ticks;
 
     thread->expire_tick = expire;
     thread->wheel_slot = (mini_os_uint8_t)slot;
     thread->state = MINI_OS_THREAD_STATE_BLOCKED;
 
-    head = &s_wheel[slot];
+    head = &cpu->wheel[slot];
     if (mini_os_list_is_empty(head))
     {
         (void)mini_os_list_tail(&thread->list_node, head);
-        s_wheel_min_expire[slot] = expire;
-        s_wheel_bitmap |= (1u << slot);
+        cpu->wheel_min_expire[slot] = expire;
+        cpu->wheel_bitmap |= (1u << slot);
     }
-    else if ((mini_os_int32_t)(expire - s_wheel_min_expire[slot]) < 0)
+    else if ((mini_os_int32_t)(expire - cpu->wheel_min_expire[slot]) < 0)
     {
         (void)mini_os_list_head(&thread->list_node, head);
-        s_wheel_min_expire[slot] = expire;
+        cpu->wheel_min_expire[slot] = expire;
     }
     else
     {
@@ -767,7 +1486,7 @@ mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ti
         {
             mini_os_list_t* pos;
 
-            if ((mini_os_uint32_t)(expire - s_wheel_min_expire[slot]) <= (mini_os_uint32_t)(tail->expire_tick - expire))
+            if ((mini_os_uint32_t)(expire - cpu->wheel_min_expire[slot]) <= (mini_os_uint32_t)(tail->expire_tick - expire))
             {
                 for (pos = head->next->next; pos != head; pos = pos->next)
                 {
@@ -792,15 +1511,15 @@ mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ti
         }
     }
 
-    if (s_wheel_nearest_valid == MINI_OS_FALSE)
+    if (cpu->wheel_nearest_valid == MINI_OS_FALSE)
     {
-        s_wheel_nearest_expire = expire;
-        s_wheel_nearest_valid = MINI_OS_TRUE;
-        s_wheel_nearest_dirty = MINI_OS_FALSE;
+        cpu->wheel_nearest_expire = expire;
+        cpu->wheel_nearest_valid = MINI_OS_TRUE;
+        cpu->wheel_nearest_dirty = MINI_OS_FALSE;
     }
-    else if (s_wheel_nearest_dirty == MINI_OS_FALSE && (mini_os_int32_t)(expire - s_wheel_nearest_expire) < 0)
+    else if (cpu->wheel_nearest_dirty == MINI_OS_FALSE && (mini_os_int32_t)(expire - cpu->wheel_nearest_expire) < 0)
     {
-        s_wheel_nearest_expire = expire;
+        cpu->wheel_nearest_expire = expire;
     }
     return MINI_OS_OK;
 #else
@@ -809,13 +1528,14 @@ mini_os_err_t mini_os_wheel_insert(mini_os_thread_t* thread, mini_os_uint32_t ti
     if (thread == MINI_OS_NULL || ticks == 0u)
         return MINI_OS_ERR_INVAL;
 
-    slot = (s_current_slot + ticks) & MINI_OS_TICK_WHEEL_MASK;
+    cpu = mini_os_cpu_sched_of(thread);
+    slot = (cpu->current_slot + ticks) & MINI_OS_TICK_WHEEL_MASK;
     round = (ticks - 1u) >> (MINI_OS_CTZ(MINI_OS_TICK_WHEEL));
 
     thread->round = round;
     thread->wheel_slot = (mini_os_uint8_t)slot;
     thread->state = MINI_OS_THREAD_STATE_BLOCKED;
-    mini_os_list_tail(&thread->list_node, &s_wheel[slot]);
+    mini_os_list_tail(&thread->list_node, &cpu->wheel[slot]);
     return MINI_OS_OK;
 #endif
 }
@@ -831,7 +1551,7 @@ mini_os_uint32_t mini_os_wheel_remain(mini_os_thread_t* thread)
 
     if (thread == MINI_OS_NULL || thread->wheel_slot >= MINI_OS_TICK_WHEEL)
         return 0u;
-    remain = ((mini_os_uint32_t)thread->wheel_slot - s_current_slot) & MINI_OS_TICK_WHEEL_MASK;
+    remain = ((mini_os_uint32_t)thread->wheel_slot - mini_os_cpu_sched_of(thread)->current_slot) & MINI_OS_TICK_WHEEL_MASK;
     if (remain == 0u)
         remain = MINI_OS_TICK_WHEEL; /* zero slot distance = full revolution (matches ticks - 1 round formula) */
     return remain + thread->round * MINI_OS_TICK_WHEEL;
@@ -840,16 +1560,18 @@ mini_os_uint32_t mini_os_wheel_remain(mini_os_thread_t* thread)
 
 void mini_os_schedule_delay(mini_os_uint32_t ticks)
 {
-    mini_os_irq_t irq_level;
+    mini_os_uint32_t core;
+    mini_os_irq_t    irq_level;
 
     if (mini_os_current_thread == MINI_OS_NULL || ticks == 0u)
         return;
-    irq_level = mini_os_irq_save();
+    core = mini_os_cpu_id();
+    irq_level = mini_os_sched_lock_enter_core(core);
 
     mini_os_remove_thread_from_ready_running_list(mini_os_current_thread);
     mini_os_wheel_insert(mini_os_current_thread, ticks);
 
-    mini_os_irq_restore(irq_level);
+    mini_os_sched_lock_exit_core(core, irq_level);
     mini_os_schedule_yield();
 }
 
@@ -857,39 +1579,53 @@ mini_os_err_t mini_os_sync_wait_park_ex(mini_os_list_t* wait_list, mini_os_uint3
                                         mini_os_bool_t* out_ref_held)
 {
     mini_os_thread_t* current;
+    mini_os_uint32_t  core;
     mini_os_bool_t    status;
     mini_os_bool_t    held;
+    mini_os_irq_t     sched_irq;
     mini_os_irq_t     irq;
 
     if (wait_list == MINI_OS_NULL || timeout_tick == 0 || mini_os_current_thread == MINI_OS_NULL)
     {
-        mini_os_irq_restore(irq_level);
+        mini_os_wait_lock_exit(wait_obj, irq_level);
         return MINI_OS_ERR_INVAL;
     }
 
-    /* Park inside caller's critical section via wait_node (and list_node for finite wheel timeout). */
+    /* Park inside caller's wait lock (Level 3 -> Level 4) via wait_node and time wheel. */
     current = mini_os_current_thread;
-    (void)mini_os_remove_thread_from_ready_running_list(current);
-    current->state = MINI_OS_THREAD_STATE_BLOCKED;
+    core = (mini_os_uint32_t)current->core_id;
     current->wait_list = wait_list;
+#if MINI_OS_SMP
+    current->wait_lock = mini_os_wait_lock_of(wait_obj);
+#endif
 #if MINI_OS_EVENT
     current->wait_mask = wait_mask;
+#else
+    (void)wait_mask;
 #endif
     current->wait_status = MINI_OS_SYNC_WAKE_TIMEOUT;
     mini_os_sync_wait_ref_push_ex(current, wait_obj, wait_storage, wait_aux_free, wait_size);
     mini_os_list_tail(&current->wait_node, wait_list);
+
+    sched_irq = mini_os_sched_lock_enter_core(core);
+    (void)mini_os_remove_thread_from_ready_running_list(current);
+    current->state = MINI_OS_THREAD_STATE_BLOCKED;
     if (timeout_tick != (mini_os_tick_t)-1)
     {
         (void)mini_os_wheel_insert(current, (mini_os_uint32_t)timeout_tick);
     }
-    mini_os_irq_restore(irq_level);
+    mini_os_sched_lock_exit_core(core, sched_irq);
+    mini_os_wait_lock_exit(wait_obj, irq_level);
     (void)mini_os_schedule_yield();
 
-    irq = mini_os_irq_save();
+    irq = mini_os_wait_lock_enter(wait_obj);
     status = current->wait_status;
     current->wait_status = MINI_OS_SYNC_WAKE_OK;
+#if MINI_OS_SMP
+    current->wait_lock = MINI_OS_NULL;
+#endif
     held = mini_os_sync_wait_ref_pop(current);
-    mini_os_irq_restore(irq);
+    mini_os_wait_lock_exit(wait_obj, irq);
 
     if (out_ref_held != MINI_OS_NULL)
         *out_ref_held = held;
@@ -984,14 +1720,243 @@ void mini_os_sync_wait_ref_drop_all(mini_os_thread_t* thread)
 
 void mini_os_sync_wake_thread(mini_os_thread_t* thread, mini_os_bool_t succeeded)
 {
+    mini_os_irq_t sched_irq;
+
     mini_os_list_remove(&thread->wait_node);
     thread->wait_list = MINI_OS_NULL;
+#if MINI_OS_SMP
+    thread->wait_lock = MINI_OS_NULL;
+#endif
     thread->wait_status = succeeded;
+    sched_irq = mini_os_sched_lock_enter_all();
     if (thread->wheel_slot < MINI_OS_TICK_WHEEL)
     {
         (void)mini_os_wheel_remove(thread);
     }
+#if MINI_OS_SMP
+    mini_os_smp_try_push_locked(thread);
+#endif
     (void)mini_os_add_thread_to_ready_running_list(thread);
+#if MINI_OS_SMP
+    if ((mini_os_uint32_t)thread->core_id != mini_os_cpu_id())
+        mini_os_schedule_preempt_core((mini_os_uint32_t)thread->core_id);
+#endif
+    mini_os_sched_lock_exit_all(sched_irq);
+}
+
+#if MINI_OS_SMP
+/* Check core migration eligibility; mandatory=TRUE ignores load-balance cooldown and thresholds. */
+static mini_os_bool_t mini_os_smp_can_migrate_core_locked(const mini_os_thread_t* thread, mini_os_uint32_t src_core, mini_os_uint32_t dst_core, mini_os_bool_t mandatory)
+{
+    const mini_os_cpu_sched_t* src_cpu;
+    const mini_os_cpu_sched_t* dst_cpu;
+
+    if (thread == MINI_OS_NULL || src_core == dst_core || dst_core >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_FALSE;
+    if (thread->on_cpu != MINI_OS_FALSE || thread->priority >= (mini_os_uint8_t)(MINI_OS_PRIORITY - 1))
+        return MINI_OS_FALSE;
+    if ((thread->cpu_affinity & (1u << dst_core)) == 0u)
+        return MINI_OS_FALSE;
+
+    src_cpu = &g_cpu_sched[src_core];
+    dst_cpu = &g_cpu_sched[dst_core];
+    (void)src_cpu;
+    (void)dst_cpu;
+
+    if (mandatory == MINI_OS_FALSE)
+    {
+        if (MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS > 0u && thread->has_migrated != MINI_OS_FALSE)
+        {
+            if ((mini_os_int32_t)(g_global_tick - thread->last_migrate_tick) < (mini_os_int32_t)MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS)
+                return MINI_OS_FALSE;
+        }
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+        /* Do not auto-migrate mutex PI-promoted non-DL holders mid-inheritance. */
+        if (thread->sched_policy != MINI_OS_SCHED_DEADLINE && thread->dl_deadline_inherit != 0)
+            return MINI_OS_FALSE;
+#endif
+    }
+#if MINI_OS_THREAD_DEADLINE
+    if (thread->sched_policy == MINI_OS_SCHED_DEADLINE)
+    {
+        mini_os_uint64_t task_bw;
+
+        if (mandatory == MINI_OS_FALSE)
+        {
+            mini_os_uint64_t min_bw;
+
+            if (MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT >= 100u || thread->dl_period <= 0)
+                return MINI_OS_FALSE;
+            min_bw = ((mini_os_uint64_t)MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT * (mini_os_uint64_t)MINI_OS_DL_BW_SCALE) / 100u;
+            if (src_cpu->dl_this_bw < min_bw)
+                return MINI_OS_FALSE;
+        }
+        task_bw = mini_os_dl_bw_of(thread->dl_run_time, (mini_os_tick_t)thread->dl_period);
+        if (dst_cpu->dl_this_bw + task_bw > (mini_os_uint64_t)MINI_OS_DL_BW_MAX)
+            return MINI_OS_FALSE;
+        if (mandatory == MINI_OS_FALSE && dst_cpu->dl_this_bw + task_bw >= src_cpu->dl_this_bw)
+            return MINI_OS_FALSE;
+    }
+#endif
+    return MINI_OS_TRUE;
+}
+
+static mini_os_bool_t mini_os_smp_can_auto_migrate_locked(const mini_os_thread_t* thread, mini_os_uint32_t src_core, mini_os_uint32_t dst_core)
+{
+    return mini_os_smp_can_migrate_core_locked(thread, src_core, dst_core, MINI_OS_FALSE);
+}
+
+/* Push waking thread to an idle or less-loaded core, or evict immediately off a forbidden core. */
+static void mini_os_smp_try_push_locked(mini_os_thread_t* thread)
+{
+    mini_os_uint32_t  src_core;
+    mini_os_thread_t* src_cur;
+    mini_os_uint32_t  best_core;
+    mini_os_bool_t    best_is_idle = MINI_OS_FALSE;
+    mini_os_bool_t    must_evict;
+    mini_os_uint32_t  online_mask;
+    mini_os_uint32_t  c;
+
+    if (thread == MINI_OS_NULL)
+        return;
+    src_core = (mini_os_uint32_t)thread->core_id;
+    src_cur = mini_os_current_threads[src_core];
+    online_mask = mini_os_smp_online_mask();
+    must_evict = (mini_os_bool_t)((thread->cpu_affinity & (1u << src_core)) == 0u);
+
+    /* Prefer owning core only when it remains permitted by cpu_affinity. */
+    if (must_evict == MINI_OS_FALSE)
+    {
+        if (src_cur == MINI_OS_NULL || src_cur->priority >= (mini_os_uint8_t)(MINI_OS_PRIORITY - 1))
+            return;
+#if MINI_OS_THREAD_DEADLINE
+        if (thread->sched_policy != MINI_OS_SCHED_DEADLINE && src_cur->sched_policy != MINI_OS_SCHED_DEADLINE && thread->priority < src_cur->priority)
+            return;
+#else
+        if (thread->priority < src_cur->priority)
+            return;
+#endif
+    }
+
+    best_core = src_core;
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
+    {
+        mini_os_thread_t* dst_cur;
+        mini_os_bool_t    dst_idle;
+
+        if (c == src_core || (online_mask & (1u << c)) == 0u ||
+            mini_os_smp_can_migrate_core_locked(thread, src_core, c, must_evict) == MINI_OS_FALSE)
+            continue;
+        dst_cur = mini_os_current_threads[c];
+        dst_idle = (mini_os_bool_t)(dst_cur == MINI_OS_NULL || dst_cur->priority >= (mini_os_uint8_t)(MINI_OS_PRIORITY - 1));
+        if (dst_idle != MINI_OS_FALSE)
+        {
+            best_core = c;
+            best_is_idle = MINI_OS_TRUE;
+            break;
+        }
+#if MINI_OS_THREAD_DEADLINE
+        if (thread->sched_policy == MINI_OS_SCHED_DEADLINE)
+        {
+            if (best_core == src_core || g_cpu_sched[c].dl_this_bw < g_cpu_sched[best_core].dl_this_bw)
+                best_core = c;
+        }
+        else if (must_evict != MINI_OS_FALSE || (dst_cur->sched_policy != MINI_OS_SCHED_DEADLINE && thread->priority < dst_cur->priority))
+#else
+        if (must_evict != MINI_OS_FALSE || thread->priority < dst_cur->priority)
+#endif
+        {
+            if (best_is_idle == MINI_OS_FALSE &&
+                (best_core == src_core || dst_cur->priority > mini_os_current_threads[best_core]->priority))
+                best_core = c;
+        }
+    }
+
+    if (best_core != src_core)
+        (void)mini_os_schedule_migrate_locked(thread, best_core, (must_evict == MINI_OS_FALSE) ? MINI_OS_TRUE : MINI_OS_FALSE);
+}
+#endif /* MINI_OS_SMP */
+
+mini_os_bool_t mini_os_schedule_idle_pull(void)
+{
+#if MINI_OS_SMP
+    mini_os_irq_t        irq = mini_os_sched_lock_enter_all();
+    mini_os_uint32_t     self = mini_os_cpu_id();
+    mini_os_cpu_sched_t* self_cpu = &g_cpu_sched[self];
+    mini_os_uint32_t     c;
+    mini_os_thread_t*    stolen = MINI_OS_NULL;
+
+#if MINI_OS_THREAD_DEADLINE
+    if (mini_os_list_is_empty(&self_cpu->dl_ready_list) == MINI_OS_FALSE)
+    {
+        mini_os_sched_lock_exit_all(irq);
+        return MINI_OS_FALSE;
+    }
+#endif
+    if (mini_os_cpu_highest_priority(self_cpu) < (mini_os_uint8_t)(MINI_OS_PRIORITY - 1))
+    {
+        mini_os_sched_lock_exit_all(irq);
+        return MINI_OS_FALSE;
+    }
+
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM && stolen == MINI_OS_NULL; c++)
+    {
+        mini_os_cpu_sched_t* src_cpu;
+        mini_os_thread_t*    src_cur;
+        mini_os_uint32_t     p;
+
+        if (c == self)
+            continue;
+        src_cpu = &g_cpu_sched[c];
+        src_cur = mini_os_current_threads[c];
+
+#if MINI_OS_THREAD_DEADLINE
+        {
+            mini_os_list_t* node;
+
+            for (node = src_cpu->dl_ready_list.next; node != &src_cpu->dl_ready_list; node = node->next)
+            {
+                mini_os_thread_t* cand = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+                if (cand != src_cur && mini_os_smp_can_auto_migrate_locked(cand, c, self) != MINI_OS_FALSE)
+                {
+                    stolen = cand;
+                    break;
+                }
+            }
+            if (stolen != MINI_OS_NULL)
+                break;
+        }
+#endif
+        for (p = 0u; p < (mini_os_uint32_t)(MINI_OS_PRIORITY - 1); p++)
+        {
+            mini_os_list_t* node;
+
+            if ((src_cpu->priority & (1u << p)) == 0u)
+                continue;
+            for (node = src_cpu->ready_running_list[p].next; node != &src_cpu->ready_running_list[p]; node = node->next)
+            {
+                mini_os_thread_t* cand = mini_os_container_of(node, mini_os_thread_t, list_node);
+
+                if (cand != src_cur && mini_os_smp_can_auto_migrate_locked(cand, c, self) != MINI_OS_FALSE)
+                {
+                    stolen = cand;
+                    break;
+                }
+            }
+            if (stolen != MINI_OS_NULL)
+                break;
+        }
+    }
+
+    if (stolen != MINI_OS_NULL && mini_os_schedule_migrate_locked(stolen, self, MINI_OS_TRUE) == MINI_OS_OK)
+    {
+        mini_os_sched_lock_exit_all(irq);
+        return MINI_OS_TRUE;
+    }
+    mini_os_sched_lock_exit_all(irq);
+#endif
+    return MINI_OS_FALSE;
 }
 
 mini_os_bool_t mini_os_sync_wake_all(mini_os_list_t* wait_list, mini_os_bool_t succeeded)
@@ -1028,44 +1993,82 @@ static void mini_os_tick_slice_decrement(void)
     if (current_thread->remain_tick == 0)
     {
         current_thread->remain_tick = current_thread->init_tick_num;
-        mini_os_schedule_yield();
+        mini_os_yield_trigger();
     }
 }
 #endif
 
-void mini_os_systick_handler(void)
+static void mini_os_global_tick_advance_locked(mini_os_uint32_t delta)
 {
-    mini_os_irq_t irq_level = mini_os_irq_save();
-#if MINI_OS_TICK_WHEEL_OPT
-    g_global_tick++;
+    mini_os_irq_t    tick_irq = mini_os_lock_enter(&s_tick_lock);
+    mini_os_uint32_t prev = g_global_tick;
+    mini_os_uint32_t next = prev + delta;
+
+    MINI_OS_ATOMIC_STORE(&g_global_tick, next, MINI_OS_RELEASE);
 #if MINI_OS_LONG_TIME
-    if (g_global_tick == 0u)
+    if (next < prev)
         g_global_tick_overflow++;
+#else
+    (void)prev;
 #endif
-    mini_os_tick_decrement();
+    mini_os_lock_exit(&s_tick_lock, tick_irq);
+}
+
+static void mini_os_tick_core_locked(mini_os_uint32_t core, mini_os_bool_t advance_global, mini_os_irq_t* sched_irq)
+{
+#if MINI_OS_TICK_WHEEL_OPT
+    if (advance_global != MINI_OS_FALSE)
+        mini_os_global_tick_advance_locked(1u);
+    mini_os_tick_decrement_safe(core, sched_irq);
 #if MINI_OS_TIME_SLICE
     mini_os_tick_slice_decrement();
 #endif
 #else
-    mini_os_tick_decrement();
+    mini_os_tick_decrement_safe(core, sched_irq);
 #if MINI_OS_TIME_SLICE
     mini_os_tick_slice_decrement();
 #endif
-    g_global_tick++;
-#if MINI_OS_LONG_TIME
-    if (g_global_tick == 0u)
-        g_global_tick_overflow++;
-#endif
+    if (advance_global != MINI_OS_FALSE)
+        mini_os_global_tick_advance_locked(1u);
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 #if MINI_OS_THREAD_DEADLINE
-    /* Replenish due periods after g_global_tick advances so DL helpers see updated now. */
-    mini_os_dl_replenish_due();
-    mini_os_dl_tick_decrement(mini_os_current_thread);
+    {
+        mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
+
+        /* Replenish due periods after g_global_tick advances so DL helpers see updated now. */
+        mini_os_dl_replenish_due(cpu);
+        mini_os_dl_tick_decrement(cpu, mini_os_current_thread);
+    }
 #endif
+}
+
+void mini_os_systick_handler(void)
+{
+    mini_os_uint32_t core = mini_os_cpu_id();
+    mini_os_irq_t    irq_level = mini_os_sched_lock_enter_core(core);
+    mini_os_bool_t   is_primary = (mini_os_bool_t)(core == 0u);
+
+    mini_os_tick_core_locked(core, is_primary, &irq_level);
+    mini_os_sched_lock_exit_core(core, irq_level);
+
 #if MINI_OS_TIMER
-    mini_os_timer_tick();
+    if (is_primary != MINI_OS_FALSE)
+        mini_os_timer_tick();
 #endif
-    mini_os_irq_restore(irq_level);
+
+#if MINI_OS_SMP && !MINI_OS_SMP_PER_CORE_SYSTICK
+    if (is_primary != MINI_OS_FALSE)
+    {
+        mini_os_uint32_t mask = mini_os_smp_online_mask();
+        mini_os_uint32_t c;
+
+        for (c = 1u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
+        {
+            if ((mask & (1u << c)) != 0u)
+                (void)mini_os_ipi_send(c, MINI_OS_IPI_OP_TICK);
+        }
+    }
+#endif
 
     (void)mini_os_schedule_yield_isr();
 }
@@ -1073,58 +2076,62 @@ void mini_os_systick_handler(void)
 #if MINI_OS_TICK_WHEEL_OPT
 mini_os_uint32_t mini_os_tickless_next_delta(void)
 {
-    mini_os_irq_t    irq = mini_os_irq_save();
-    mini_os_uint32_t delta = mini_os_wheel_next_expire_delta_locked(g_global_tick);
+    mini_os_uint32_t     core = mini_os_cpu_id();
+    mini_os_irq_t        irq = mini_os_sched_lock_enter_core(core);
+    mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
+    mini_os_uint32_t     delta = mini_os_wheel_next_expire_delta_locked(cpu, MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE));
+
+    mini_os_sched_lock_exit_core(core, irq);
 
 #if MINI_OS_TIMER
-    mini_os_uint32_t t_delta = mini_os_timer_next_expire_delta();
+    if (core == 0u)
+    {
+        mini_os_uint32_t t_delta = mini_os_timer_next_expire_delta();
 
-    if (t_delta < delta)
-        delta = t_delta;
+        if (t_delta < delta)
+            delta = t_delta;
+    }
 #endif
-    mini_os_irq_restore(irq);
     return delta;
 }
 
 void mini_os_tickless_step(mini_os_uint32_t elapsed_ticks)
 {
-    mini_os_irq_t    irq;
-    mini_os_uint32_t prev;
-    mini_os_uint32_t bm;
+    mini_os_irq_t        irq;
+    mini_os_uint32_t     core;
+    mini_os_cpu_sched_t* cpu;
+    mini_os_bool_t       is_primary;
+    mini_os_uint32_t     now;
+    mini_os_uint32_t     s;
 
     if (elapsed_ticks == 0u)
         return;
 
-    irq = mini_os_irq_save();
-    prev = g_global_tick;
-    g_global_tick += elapsed_ticks;
-#if MINI_OS_LONG_TIME
-    if (g_global_tick < prev)
-        g_global_tick_overflow++;
-#else
-    (void)prev;
-#endif
-    s_current_slot = mini_os_wheel_mod31(s_current_slot + elapsed_ticks);
+    core = mini_os_cpu_id();
+    irq = mini_os_sched_lock_enter_core(core);
+    cpu = &g_cpu_sched[core];
+    is_primary = (mini_os_bool_t)(core == 0u);
+    if (is_primary != MINI_OS_FALSE)
+        mini_os_global_tick_advance_locked(elapsed_ticks);
+    now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
+    cpu->current_slot = mini_os_wheel_mod31(cpu->current_slot + elapsed_ticks);
 
-    /* Fast sweep: inspect only non-empty slots whose cached min_expire <= now (<= 31 checks,
-     * handles early external wakeup, exact multi-revolution jump, and hardware oversleep alike). */
-    bm = s_wheel_bitmap;
-    while (bm != 0u)
+    /* Fast sweep across the 31 prime slots via lock-safe escalation helper. */
+    for (s = 0u; s < (mini_os_uint32_t)MINI_OS_TICK_WHEEL; s++)
     {
-        mini_os_uint32_t s = (mini_os_uint32_t)MINI_OS_CTZ(bm);
-
-        bm &= (bm - 1u);
-        if ((mini_os_int32_t)(s_wheel_min_expire[s] - g_global_tick) <= 0)
-            mini_os_wheel_process_slot(s, g_global_tick);
+        if ((cpu->wheel_bitmap & (1u << s)) != 0u && (mini_os_int32_t)(cpu->wheel_min_expire[s] - now) <= 0)
+            mini_os_wheel_process_slot_safe(core, s, now, &irq);
     }
 
 #if MINI_OS_THREAD_DEADLINE
-    mini_os_dl_replenish_due();
+    mini_os_dl_replenish_due(cpu);
 #endif
+    mini_os_sched_lock_exit_core(core, irq);
+
 #if MINI_OS_TIMER
-    mini_os_timer_tick_advance(elapsed_ticks);
+    if (is_primary != MINI_OS_FALSE)
+        mini_os_timer_tick_advance(elapsed_ticks);
 #endif
-    mini_os_irq_restore(irq);
 
     (void)mini_os_schedule_yield_isr();
 }
@@ -1137,10 +2144,10 @@ mini_os_err_t mini_os_get_tick_long_time(mini_os_uint32_t* tick, mini_os_uint32_
 
     if (tick == MINI_OS_NULL || overflow == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    irq = mini_os_irq_save();
+    irq = mini_os_lock_enter(&s_tick_lock);
     *tick = g_global_tick;
     *overflow = g_global_tick_overflow;
-    mini_os_irq_restore(irq);
+    mini_os_lock_exit(&s_tick_lock, irq);
     return MINI_OS_OK;
 }
 #endif
@@ -1149,13 +2156,13 @@ mini_os_err_t mini_os_get_tick(mini_os_tick_t* tick)
 {
     if (tick == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    *tick = (mini_os_tick_t)g_global_tick;
+    *tick = (mini_os_tick_t)MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
     return MINI_OS_OK;
 }
 
 mini_os_uint32_t mini_os_tick_until(mini_os_uint32_t deadline)
 {
-    mini_os_uint32_t now = g_global_tick;
+    mini_os_uint32_t now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
 
     if ((mini_os_int32_t)(deadline - now) <= 0)
         return 0u;
@@ -1174,4 +2181,160 @@ MINI_OS_WEAK void mini_os_systick_init(mini_os_uint32_t ticks_per_ms)
     MINI_OS_SYSTICK_RELOAD = reload - 1u;
     MINI_OS_SYSTICK_VAL = 0u;
     MINI_OS_SYSTICK_CTRL = MINI_OS_SYSTICK_CTRL_CLKSOURCE | MINI_OS_SYSTICK_CTRL_TICKINT | MINI_OS_SYSTICK_CTRL_ENABLE;
+}
+
+static mini_os_ipi_mailbox_t s_ipi_mbox[MINI_OS_CPU_NUM];
+static mini_os_ipi_fn_t      s_ipi_handlers[MINI_OS_IPI_OP_MAX];
+
+void mini_os_ipi_init(void)
+{
+    mini_os_uint32_t c;
+    mini_os_uint32_t i;
+
+    for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
+    {
+        MINI_OS_ATOMIC_STORE(&s_ipi_mbox[c].pending_mask, 0u, MINI_OS_RELAXED);
+        MINI_OS_ATOMIC_STORE(&s_ipi_mbox[c].msg_head, (mini_os_ipi_msg_t*)MINI_OS_NULL, MINI_OS_RELAXED);
+    }
+    for (i = 0u; i < (mini_os_uint32_t)MINI_OS_IPI_OP_MAX; i++)
+        s_ipi_handlers[i] = MINI_OS_NULL;
+}
+
+mini_os_err_t mini_os_ipi_set_handler(mini_os_ipi_op_t op, mini_os_ipi_fn_t handler)
+{
+    if ((mini_os_uint32_t)op == (mini_os_uint32_t)MINI_OS_IPI_OP_NONE || (mini_os_uint32_t)op >= (mini_os_uint32_t)MINI_OS_IPI_OP_MAX)
+        return MINI_OS_ERR_INVAL;
+    s_ipi_handlers[(mini_os_uint32_t)op] = handler;
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_ipi_send(mini_os_uint32_t core_id, mini_os_ipi_op_t op)
+{
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_ERR_INVAL;
+    if ((mini_os_uint32_t)op == (mini_os_uint32_t)MINI_OS_IPI_OP_NONE || (mini_os_uint32_t)op >= (mini_os_uint32_t)MINI_OS_IPI_OP_MAX)
+        return MINI_OS_ERR_INVAL;
+
+    (void)MINI_OS_ATOMIC_FETCH_OR(&s_ipi_mbox[core_id].pending_mask, MINI_OS_IPI_BIT(op), MINI_OS_ACQ_REL);
+    mini_os_port_ipi_trigger(core_id);
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_ipi_send_msg(mini_os_uint32_t core_id, mini_os_ipi_msg_t* msg, mini_os_bool_t wait_done)
+{
+    mini_os_ipi_msg_t* old_head;
+
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM || msg == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    if ((mini_os_uint32_t)msg->op == (mini_os_uint32_t)MINI_OS_IPI_OP_NONE || (mini_os_uint32_t)msg->op >= (mini_os_uint32_t)MINI_OS_IPI_OP_MAX)
+        return MINI_OS_ERR_INVAL;
+
+    MINI_OS_ATOMIC_STORE(&msg->done, 0u, MINI_OS_RELEASE);
+    mini_os_port_smp_cache_sync(msg, sizeof(*msg), MINI_OS_TRUE);
+    old_head = MINI_OS_ATOMIC_LOAD(&s_ipi_mbox[core_id].msg_head, MINI_OS_RELAXED);
+    do
+    {
+        msg->next = old_head;
+        mini_os_port_smp_cache_sync(msg, sizeof(*msg), MINI_OS_TRUE);
+    } while (!MINI_OS_ATOMIC_CAS(&s_ipi_mbox[core_id].msg_head, &old_head, msg, MINI_OS_RELEASE, MINI_OS_RELAXED));
+
+    (void)MINI_OS_ATOMIC_FETCH_OR(&s_ipi_mbox[core_id].pending_mask, MINI_OS_IPI_BIT(msg->op), MINI_OS_ACQ_REL);
+    mini_os_port_ipi_trigger(core_id);
+
+    if (wait_done != MINI_OS_FALSE)
+    {
+        while (MINI_OS_ATOMIC_LOAD(&msg->done, MINI_OS_ACQUIRE) == 0u)
+        {
+            mini_os_port_smp_cache_sync(&msg->done, sizeof(msg->done), MINI_OS_FALSE);
+            mini_os_pause();
+        }
+    }
+    return MINI_OS_OK;
+}
+
+void mini_os_ipi_handler(void)
+{
+    mini_os_uint32_t       core_id = mini_os_cpu_id();
+    mini_os_ipi_mailbox_t* mbox = &s_ipi_mbox[core_id];
+    mini_os_uint32_t       mask = MINI_OS_ATOMIC_EXCHANGE(&mbox->pending_mask, 0u, MINI_OS_ACQ_REL);
+    mini_os_ipi_msg_t*     raw = MINI_OS_ATOMIC_EXCHANGE(&mbox->msg_head, (mini_os_ipi_msg_t*)MINI_OS_NULL, MINI_OS_ACQ_REL);
+    mini_os_ipi_msg_t*     fifo = MINI_OS_NULL;
+    mini_os_uint32_t       msg_ops = 0u;
+    mini_os_uint32_t       rem;
+
+    /* Reverse MPSC LIFO stack into arrival FIFO order before dispatching payloads. */
+    while (raw != MINI_OS_NULL)
+    {
+        mini_os_ipi_msg_t* next;
+
+        mini_os_port_smp_cache_sync(raw, sizeof(*raw), MINI_OS_FALSE);
+        next = raw->next;
+        raw->next = fifo;
+        fifo = raw;
+        raw = next;
+    }
+
+    while (fifo != MINI_OS_NULL)
+    {
+        mini_os_ipi_msg_t* msg = fifo;
+        mini_os_ipi_op_t   op = msg->op;
+        mini_os_ipi_fn_t   fn = msg->fn;
+
+        fifo = msg->next;
+        msg->next = MINI_OS_NULL;
+        if (fn == MINI_OS_NULL && (mini_os_uint32_t)op < (mini_os_uint32_t)MINI_OS_IPI_OP_MAX)
+            fn = s_ipi_handlers[(mini_os_uint32_t)op];
+        if (fn != MINI_OS_NULL)
+            fn(op, msg->data);
+        if ((mini_os_uint32_t)op < (mini_os_uint32_t)MINI_OS_IPI_OP_MAX)
+            msg_ops |= MINI_OS_IPI_BIT(op);
+        MINI_OS_ATOMIC_STORE(&msg->done, 1u, MINI_OS_RELEASE);
+        mini_os_port_smp_cache_sync(msg, sizeof(*msg), MINI_OS_TRUE);
+    }
+
+    if ((mask & MINI_OS_IPI_BIT(MINI_OS_IPI_OP_HALT)) != 0u)
+    {
+        mini_os_irq_disable();
+        for (;;)
+            mini_os_wfi();
+    }
+    if ((mask & MINI_OS_IPI_BIT(MINI_OS_IPI_OP_TICK)) != 0u)
+    {
+        mini_os_irq_t tick_irq = mini_os_sched_lock_enter_core(core_id);
+
+        mini_os_tick_core_locked(core_id, MINI_OS_FALSE, &tick_irq);
+        mini_os_sched_lock_exit_core(core_id, tick_irq);
+        (void)mini_os_schedule_yield_isr();
+    }
+#if MINI_OS_MPU
+    if ((mask & MINI_OS_IPI_BIT(MINI_OS_IPI_OP_MPU_SYNC)) != 0u)
+        mini_os_mpu_sync_local();
+#endif
+#if MINI_OS_WORKQUEUE
+    if ((mask & MINI_OS_IPI_BIT(MINI_OS_IPI_OP_WORK)) != 0u)
+        mini_os_workqueue_wake_isr();
+#endif
+
+    rem = mask & ~msg_ops &
+          ~(MINI_OS_IPI_BIT(MINI_OS_IPI_OP_RESCHED) | MINI_OS_IPI_BIT(MINI_OS_IPI_OP_WORK) | MINI_OS_IPI_BIT(MINI_OS_IPI_OP_HALT) | MINI_OS_IPI_BIT(MINI_OS_IPI_OP_TICK) |
+            MINI_OS_IPI_BIT(MINI_OS_IPI_OP_MPU_SYNC));
+    while (rem != 0u)
+    {
+        mini_os_uint32_t op_idx = (mini_os_uint32_t)MINI_OS_CTZ(rem);
+        mini_os_ipi_fn_t fn = s_ipi_handlers[op_idx];
+
+        rem &= (rem - 1u);
+        if (fn != MINI_OS_NULL)
+            fn((mini_os_ipi_op_t)op_idx, MINI_OS_NULL);
+    }
+
+    if ((mask & MINI_OS_IPI_BIT(MINI_OS_IPI_OP_RESCHED)) != 0u)
+        mini_os_yield_trigger();
+}
+
+const mini_os_ipi_mailbox_t* mini_os_ipi_mailbox_get(mini_os_uint32_t core_id)
+{
+    if (core_id >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        return MINI_OS_NULL;
+    return &s_ipi_mbox[core_id];
 }

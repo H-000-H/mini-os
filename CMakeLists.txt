@@ -101,6 +101,20 @@ else()
     message(STATUS "mini-os: hardware MPU isolation OFF")
 endif()
 
+set(MINI_OS_BUILD_WORKQUEUE ON)
+if(EXISTS "${MINI_TREE_CONFIG}")
+    file(STRINGS "${MINI_TREE_CONFIG}" _mini_os_workqueue REGEX "^CONFIG_(MINI_OS_WORKQUEUE|BH_WORK_QUEUE)=y$")
+    if(NOT _mini_os_workqueue)
+        set(MINI_OS_BUILD_WORKQUEUE OFF)
+    endif()
+endif()
+if(MINI_OS_BUILD_WORKQUEUE)
+    list(APPEND MINI_OS_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/workqueue.c)
+    message(STATUS "mini-os: lock-free per-core workqueue ON")
+else()
+    message(STATUS "mini-os: workqueue OFF (src/workqueue.c not compiled)")
+endif()
+
 add_library(${CMAKE_PROJECT_NAME}
     STATIC ${MINI_OS_SRC}
 )

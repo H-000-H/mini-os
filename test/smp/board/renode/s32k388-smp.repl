@@ -1,0 +1,4 @@
+using "platforms/cpus/nxp-s32k388.repl"
+
+big_sram: Memory.MappedMemory @ sysbus 0x30000000
+    size: 0x01000000
