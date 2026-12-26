@@ -1,5 +1,5 @@
 /* default stack size */
-__mini_os_stack_size = 0x800;     /* 2KB，change by youself need */
+__mini_os_stack_size = 0x800;     /* 2KB, adjust as needed */
 
 . = ALIGN(8);
 __mini_os_heap_start = .;
