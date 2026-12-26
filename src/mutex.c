@@ -38,12 +38,17 @@ static mini_os_list_t g_mutex_list;
 MINI_OS_CONSTRUCTOR(MINI_OS_MUTEX_REGISTRY_CONSTRUCTOR) void mini_os_mutex_registry_init(void) { mini_os_list_init(&g_mutex_list); }
 #endif
 
-/* Highest priority (lowest numeric value) on mutex wait list, or MINI_OS_PRIORITY if empty.
- * Caller holds IRQ lock. */
-static mini_os_uint8_t mini_os_mutex_highest_waiter(mini_os_mutex_t* mutex)
+/* Scan parked waiters of mutex once to extract both highest priority and earliest deadline.
+ * Caller holds mutex lock. */
+static void mini_os_mutex_scan_waiters(mini_os_mutex_t* mutex, mini_os_uint8_t* out_highest, mini_os_tick_t* out_earliest_dl)
 {
     mini_os_list_t* node;
     mini_os_uint8_t highest = MINI_OS_PRIORITY;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+    mini_os_tick_t  earliest = 0;
+#else
+    (void)out_earliest_dl;
+#endif
     mini_os_irq_t   irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
 
     for (node = mutex->semaphore.wait_list.next; node != &mutex->semaphore.wait_list; node = node->next)
@@ -52,72 +57,57 @@ static mini_os_uint8_t mini_os_mutex_highest_waiter(mini_os_mutex_t* mutex)
 
         if (waiter->priority < highest)
             highest = waiter->priority;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+        {
+            mini_os_tick_t deadline = mini_os_thread_effective_deadline(waiter);
+
+            if (deadline != 0 && (earliest == 0 || mini_os_deadline_before(deadline, earliest) != MINI_OS_FALSE))
+                earliest = deadline;
+        }
+#endif
     }
     mini_os_wait_lock_exit(&mutex->semaphore.obj, irq);
-    return highest;
+    *out_highest = highest;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+    *out_earliest_dl = earliest;
+#endif
 }
 
-/* Effective priority required by thread->base_priority and all held mutexes.
- * Caller holds IRQ lock. */
-static mini_os_uint8_t mini_os_mutex_required_priority(mini_os_thread_t* thread)
+/* Compute effective priority and inherited deadline across thread->base_priority and all held mutexes
+ * in a single pass. Caller holds mutex lock. */
+static void mini_os_mutex_required_state(mini_os_thread_t* thread, mini_os_uint8_t* out_prio, mini_os_tick_t* out_dl)
 {
     mini_os_list_t* node;
     mini_os_uint8_t required = thread->base_priority;
-
-    for (node = thread->hold_list.next; node != &thread->hold_list; node = node->next)
-    {
-        mini_os_mutex_t* held = mini_os_container_of(node, mini_os_mutex_t, hold_node);
-        mini_os_uint8_t  waiter = mini_os_mutex_highest_waiter(held);
-
-        if (waiter < required)
-            required = waiter;
-    }
-    return required;
-}
-
 #if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
-/* Earliest effective deadline among parked waiters of mutex, or 0 if none.
- * Caller holds IRQ lock. */
-static mini_os_tick_t mini_os_mutex_earliest_waiter_deadline(mini_os_mutex_t* mutex)
-{
-    mini_os_list_t* node;
-    mini_os_tick_t  earliest = 0;
-    mini_os_irq_t   irq = mini_os_wait_lock_enter(&mutex->semaphore.obj);
-
-    for (node = mutex->semaphore.wait_list.next; node != &mutex->semaphore.wait_list; node = node->next)
-    {
-        mini_os_thread_t* waiter = mini_os_container_of(node, mini_os_thread_t, wait_node);
-        mini_os_tick_t    deadline = mini_os_thread_effective_deadline(waiter);
-
-        if (deadline != 0 && (earliest == 0 || mini_os_deadline_before(deadline, earliest) != MINI_OS_FALSE))
-            earliest = deadline;
-    }
-    mini_os_wait_lock_exit(&mutex->semaphore.obj, irq);
-    return earliest;
-}
-
-/* Earliest waiter deadline across all mutexes in thread->hold_list (0 if none; own
- * dl_deadline_time is kept separate). Caller holds IRQ lock. */
-static mini_os_tick_t mini_os_mutex_required_deadline(mini_os_thread_t* thread)
-{
-    mini_os_list_t* node;
-    mini_os_tick_t  required = 0;
+    mini_os_tick_t  required_dl = 0;
+#else
+    (void)out_dl;
+#endif
 
     for (node = thread->hold_list.next; node != &thread->hold_list; node = node->next)
     {
         mini_os_mutex_t* held = mini_os_container_of(node, mini_os_mutex_t, hold_node);
-        mini_os_tick_t   waiter = mini_os_mutex_earliest_waiter_deadline(held);
+        mini_os_uint8_t  waiter_prio;
+        mini_os_tick_t   waiter_dl = 0;
 
-        if (waiter != 0 && (required == 0 || mini_os_deadline_before(waiter, required) != MINI_OS_FALSE))
-            required = waiter;
+        mini_os_mutex_scan_waiters(held, &waiter_prio, &waiter_dl);
+        if (waiter_prio < required)
+            required = waiter_prio;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+        if (waiter_dl != 0 && (required_dl == 0 || mini_os_deadline_before(waiter_dl, required_dl) != MINI_OS_FALSE))
+            required_dl = waiter_dl;
+#endif
     }
-    return required;
+    *out_prio = required;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+    *out_dl = required_dl;
+#endif
 }
-#endif /* MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE */
 
 /* Recompute priority/deadline of thread (folding in extra/extra_deadline for a taker
  * not yet on wait_list) and propagate up wait_mutex up to MINI_OS_MUTEX_PI_CHAIN_MAX.
- * Caller holds IRQ lock. */
+ * Caller holds mutex lock. */
 static void mini_os_mutex_propagate(mini_os_thread_t* thread, mini_os_uint8_t extra, mini_os_tick_t extra_deadline, mini_os_uint32_t depth)
 {
 #if !(MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE)
@@ -125,24 +115,23 @@ static void mini_os_mutex_propagate(mini_os_thread_t* thread, mini_os_uint8_t ex
 #endif
     while (thread != MINI_OS_NULL && depth < MINI_OS_MUTEX_PI_CHAIN_MAX)
     {
-        mini_os_uint8_t  required = mini_os_mutex_required_priority(thread);
+        mini_os_uint8_t  required;
+        mini_os_tick_t   required_deadline = 0;
         mini_os_mutex_t* waited;
 
+        mini_os_mutex_required_state(thread, &required, &required_deadline);
         if (extra < required)
             required = extra;
-        if (required != thread->priority)
-            (void)mini_os_thread_priority_apply(thread, required);
 
 #if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
-        {
-            mini_os_tick_t required_deadline = mini_os_mutex_required_deadline(thread);
-
-            if (extra_deadline != 0 && (required_deadline == 0 || mini_os_deadline_before(extra_deadline, required_deadline) != MINI_OS_FALSE))
-                required_deadline = extra_deadline;
-            if (required_deadline != thread->dl_deadline_inherit)
-                (void)mini_os_thread_deadline_apply(thread, required_deadline);
-            extra_deadline = required_deadline;
-        }
+        if (extra_deadline != 0 && (required_deadline == 0 || mini_os_deadline_before(extra_deadline, required_deadline) != MINI_OS_FALSE))
+            required_deadline = extra_deadline;
+        if (required != thread->priority || required_deadline != thread->dl_deadline_inherit)
+            (void)mini_os_thread_pi_apply(thread, required, required_deadline);
+        extra_deadline = required_deadline;
+#else
+        if (required != thread->priority)
+            (void)mini_os_thread_priority_apply(thread, required);
 #endif
 
         waited = thread->wait_mutex;

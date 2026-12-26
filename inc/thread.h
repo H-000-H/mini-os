@@ -437,6 +437,16 @@ mini_os_err_t mini_os_thread_priority_apply(mini_os_thread_t* thread, mini_os_ui
  *       a non-zero inherited deadline temporarily promotes non-DL holders into the DL ready queue.
  */
 mini_os_err_t mini_os_thread_deadline_apply(mini_os_thread_t* thread, mini_os_tick_t deadline);
+
+/**
+ * @brief Atomically apply effective priority and inherited deadline under one scheduler lock
+ * @param[in] thread Target thread
+ * @param[in] priority Effective priority (< MINI_OS_PRIORITY)
+ * @param[in] deadline Inherited absolute deadline in ticks, or 0 to clear
+ * @return MINI_OS_OK on success, MINI_OS_ERR_INVAL on NULL thread or out-of-range priority
+ * @note Kernel helper for mutex PI+DI propagation; re-links runnable threads at most once.
+ */
+mini_os_err_t mini_os_thread_pi_apply(mini_os_thread_t* thread, mini_os_uint8_t priority, mini_os_tick_t deadline);
 #endif /* MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE */
 
 /**

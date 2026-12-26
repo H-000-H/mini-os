@@ -87,6 +87,20 @@ static void mini_os_permission_free_locked(mini_os_permission_t* perm)
         MINI_OS_MEMSET(perm, 0, sizeof(mini_os_permission_t));
 }
 
+/* Compact active region `[0 .. used_entries - 1]` by swap-removing slot `idx`. Caller holds wait_lock. */
+static void mini_os_permission_swap_remove_at_locked(mini_os_permission_t* perm, mini_os_uint8_t idx)
+{
+    mini_os_uint8_t last = (mini_os_uint8_t)(perm->used_entries - 1u);
+
+    if (idx != last)
+        perm->entries[idx] = perm->entries[last];
+    perm->entries[last].thread = MINI_OS_NULL;
+    perm->entries[last].thread_uid = 0u;
+    perm->entries[last].cursor = 0u;
+    perm->entries[last].perm = 0u;
+    perm->used_entries = last;
+}
+
 void mini_os_permission_detach_internal(struct mini_os_obj* obj)
 {
     mini_os_permission_t* perm;
@@ -99,7 +113,7 @@ void mini_os_permission_detach_internal(struct mini_os_obj* obj)
     obj->permission = MINI_OS_NULL;
     if (perm->entries != MINI_OS_NULL)
     {
-        for (i = 0u; i < perm->max_entries; i++)
+        for (i = 0u; i < perm->used_entries; i++)
             if (perm->entries[i].thread != MINI_OS_NULL)
                 mini_os_port_mpu_revoke(perm->region_base, perm->region_size, perm->entries[i].thread);
     }
@@ -288,10 +302,9 @@ mini_os_err_t mini_os_permission_set_owner(mini_os_obj_t* obj, mini_os_thread_t*
 
 mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* thread, mini_os_uint8_t perm_flags)
 {
-    mini_os_permission_t*       perm;
-    mini_os_permission_entry_t* free_slot = MINI_OS_NULL;
-    mini_os_uint8_t             i;
-    mini_os_irq_t               irq;
+    mini_os_permission_t* perm;
+    mini_os_uint8_t       i;
+    mini_os_irq_t         irq;
 
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
@@ -311,19 +324,15 @@ mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* threa
         return MINI_OS_ERR_PERM;
     }
 
-    for (i = 0u; i < perm->max_entries; i++)
+    for (i = 0u; i < perm->used_entries;)
     {
         mini_os_permission_entry_t* entry = &perm->entries[i];
 
-        if (entry->thread != MINI_OS_NULL && mini_os_permission_entry_alive(entry) == MINI_OS_FALSE)
+        if (mini_os_permission_entry_alive(entry) == MINI_OS_FALSE)
         {
-            /* Reclaim stale slot left behind by an exited/recreated thread. */
-            entry->thread = MINI_OS_NULL;
-            entry->thread_uid = 0u;
-            entry->cursor = 0u;
-            entry->perm = 0u;
-            if (perm->used_entries > 0u)
-                perm->used_entries--;
+            /* Reclaim stale slot left behind by an exited/recreated thread via swap-remove. */
+            mini_os_permission_swap_remove_at_locked(perm, i);
+            continue;
         }
         if (entry->thread == thread && entry->thread_uid == thread->thread_uid)
         {
@@ -332,21 +341,24 @@ mini_os_err_t mini_os_permission_add(mini_os_obj_t* obj, mini_os_thread_t* threa
             mini_os_wait_lock_exit(obj, irq);
             return MINI_OS_OK;
         }
-        if (entry->thread == MINI_OS_NULL && free_slot == MINI_OS_NULL)
-            free_slot = entry;
+        i++;
     }
 
-    if (free_slot == MINI_OS_NULL)
+    if (perm->used_entries >= perm->max_entries)
     {
         mini_os_wait_lock_exit(obj, irq);
         return MINI_OS_ERR_NOSPC;
     }
 
-    free_slot->thread = thread;
-    free_slot->thread_uid = thread->thread_uid;
-    free_slot->cursor = 0u;
-    free_slot->perm = perm_flags;
-    perm->used_entries++;
+    {
+        mini_os_permission_entry_t* slot = &perm->entries[perm->used_entries];
+
+        slot->thread = thread;
+        slot->thread_uid = thread->thread_uid;
+        slot->cursor = 0u;
+        slot->perm = perm_flags;
+        perm->used_entries++;
+    }
     mini_os_port_mpu_grant(perm->region_base, perm->region_size, thread, perm_flags);
     mini_os_wait_lock_exit(obj, irq);
     return MINI_OS_OK;
@@ -378,20 +390,15 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
         return MINI_OS_ERR_PERM;
     }
 
-    for (i = 0u; i < perm->max_entries; i++)
+    for (i = 0u; i < perm->used_entries; i++)
     {
         mini_os_permission_entry_t* entry = &perm->entries[i];
 
         if (entry->thread == thread)
         {
-            entry->thread = MINI_OS_NULL;
-            entry->thread_uid = 0u;
-            entry->cursor = 0u;
-            entry->perm = 0u;
-            if (perm->used_entries > 0u)
-                perm->used_entries--;
             mini_os_port_mpu_revoke(perm->region_base, perm->region_size, thread);
             woken = mini_os_permission_evict_waiter_locked(obj, thread);
+            mini_os_permission_swap_remove_at_locked(perm, i);
             found = MINI_OS_TRUE;
             break;
         }
@@ -430,18 +437,17 @@ mini_os_err_t mini_os_permission_clear(mini_os_obj_t* obj)
         return MINI_OS_ERR_PERM;
     }
 
-    for (i = 0u; i < perm->max_entries; i++)
+    for (i = 0u; i < perm->used_entries; i++)
     {
         mini_os_permission_entry_t* entry = &perm->entries[i];
+        mini_os_thread_t*           target = entry->thread;
 
-        if (entry->thread != MINI_OS_NULL)
+        entry->thread = MINI_OS_NULL;
+        entry->thread_uid = 0u;
+        entry->cursor = 0u;
+        entry->perm = 0u;
+        if (target != MINI_OS_NULL)
         {
-            mini_os_thread_t* target = entry->thread;
-
-            entry->thread = MINI_OS_NULL;
-            entry->thread_uid = 0u;
-            entry->cursor = 0u;
-            entry->perm = 0u;
             mini_os_port_mpu_revoke(perm->region_base, perm->region_size, target);
             if (mini_os_permission_evict_waiter_locked(obj, target) != MINI_OS_FALSE)
                 woken = MINI_OS_TRUE;
@@ -512,17 +518,17 @@ mini_os_err_t mini_os_permission_seal(mini_os_obj_t* obj)
     return MINI_OS_OK;
 }
 
-/* Lookup matching entry under IRQ lock. */
+/* Lookup matching entry inside active `[0 .. used_entries - 1]` prefix under wait_lock. */
 static mini_os_permission_entry_t* mini_os_permission_find_locked(const mini_os_permission_t* perm, const mini_os_thread_t* thread)
 {
     mini_os_uint8_t i;
 
-    if (perm == MINI_OS_NULL || thread == MINI_OS_NULL)
+    if (perm == MINI_OS_NULL || perm->used_entries == 0u || thread == MINI_OS_NULL)
         return MINI_OS_NULL;
     if (thread->state == MINI_OS_THREAD_STATE_INVALID || thread->state == MINI_OS_THREAD_STATE_TERMINATED)
         return MINI_OS_NULL;
 
-    for (i = 0u; i < perm->max_entries; i++)
+    for (i = 0u; i < perm->used_entries; i++)
     {
         mini_os_permission_entry_t* entry = &perm->entries[i];
 

@@ -1218,71 +1218,55 @@ mini_os_err_t mini_os_thread_get_name(mini_os_thread_t* thread, char* name, mini
     return MINI_OS_OK;
 }
 
-/* Re-link runnable thread into new priority bucket; transiently set SUSPENDED while
- * masked because remove() preserves state and add() rejects READY/RUNNING.
- * Does not yield so mutex unlock can complete its semaphore handoff first. */
-mini_os_err_t mini_os_thread_priority_apply(mini_os_thread_t* thread, mini_os_uint8_t priority)
+/* Re-link runnable thread when effective priority and/or inherited deadline changes
+ * (transient SUSPENDED under IRQ lock because remove() preserves state and add() rejects
+ * READY/RUNNING). Does not yield so mutex unlock can complete its handoff first. */
+static mini_os_err_t mini_os_thread_sched_attrs_apply(mini_os_thread_t* thread, mini_os_bool_t set_prio, mini_os_uint8_t priority, mini_os_bool_t set_dl, mini_os_tick_t deadline)
 {
     mini_os_thread_state_t state;
-    mini_os_irq_t          irq;
-
-    if (!thread || priority >= MINI_OS_PRIORITY)
-        return MINI_OS_ERR_INVAL;
-
-    irq = mini_os_sched_lock_enter_all();
-    if (priority == thread->priority)
-    {
-        mini_os_sched_lock_exit_all(irq);
-        return MINI_OS_OK;
-    }
-    state = thread->state;
-    if (state == MINI_OS_THREAD_STATE_READY || state == MINI_OS_THREAD_STATE_RUNNING)
-    {
-        (void)mini_os_remove_thread_from_ready_running_list(thread);
-        thread->priority = priority;
-        thread->state = MINI_OS_THREAD_STATE_SUSPENDED;
-        (void)mini_os_add_thread_to_ready_running_list(thread);
-        if (state == MINI_OS_THREAD_STATE_RUNNING)
-            thread->state = MINI_OS_THREAD_STATE_RUNNING;
-    }
-    else
-    {
-        thread->priority = priority;
-    }
-    mini_os_sched_lock_exit_all(irq);
-    return MINI_OS_OK;
-}
-
-#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
-/* Re-link runnable thread when effective deadline ordering or DL-class promotion changes
- * (transient SUSPENDED under IRQ lock, as in priority_apply). Does not yield. */
-mini_os_err_t mini_os_thread_deadline_apply(mini_os_thread_t* thread, mini_os_tick_t deadline)
-{
-    mini_os_thread_state_t state;
-    mini_os_irq_t          irq;
+    mini_os_bool_t         need_prio;
+    mini_os_bool_t         need_dl = MINI_OS_FALSE;
     mini_os_bool_t         relink;
+    mini_os_irq_t          irq;
 
-    if (thread == MINI_OS_NULL)
+    if (!thread || (set_prio != MINI_OS_FALSE && priority >= MINI_OS_PRIORITY))
         return MINI_OS_ERR_INVAL;
 
+#if !(MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE)
+    (void)set_dl;
+    (void)deadline;
+#endif
+
     irq = mini_os_sched_lock_enter_all();
-    if (thread->dl_deadline_inherit == deadline)
+    need_prio = (mini_os_bool_t)(set_prio != MINI_OS_FALSE && priority != thread->priority);
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+    need_dl = (mini_os_bool_t)(set_dl != MINI_OS_FALSE && deadline != thread->dl_deadline_inherit);
+#endif
+    if (need_prio == MINI_OS_FALSE && need_dl == MINI_OS_FALSE)
     {
         mini_os_sched_lock_exit_all(irq);
         return MINI_OS_OK;
     }
+
     state = thread->state;
+    relink = need_prio;
 #if MINI_OS_THREAD_DEADLINE
-    /* Plain NORMAL threads with neither old nor new inherited deadline stay put to preserve FIFO order. */
-    relink = (mini_os_bool_t)(thread->sched_policy != MINI_OS_SCHED_NORMAL || thread->dl_deadline_inherit != 0 || deadline != 0);
-#else
-    relink = (mini_os_bool_t)(thread->sched_policy == MINI_OS_SCHED_EDF);
+    if (need_dl != MINI_OS_FALSE && (thread->sched_policy != MINI_OS_SCHED_NORMAL || thread->dl_deadline_inherit != 0 || deadline != 0))
+        relink = MINI_OS_TRUE;
+#elif MINI_OS_THREAD_EDF
+    if (need_dl != MINI_OS_FALSE && thread->sched_policy == MINI_OS_SCHED_EDF)
+        relink = MINI_OS_TRUE;
 #endif
 
     if (relink != MINI_OS_FALSE && (state == MINI_OS_THREAD_STATE_READY || state == MINI_OS_THREAD_STATE_RUNNING))
     {
         (void)mini_os_remove_thread_from_ready_running_list(thread);
-        thread->dl_deadline_inherit = deadline;
+        if (need_prio != MINI_OS_FALSE)
+            thread->priority = priority;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+        if (need_dl != MINI_OS_FALSE)
+            thread->dl_deadline_inherit = deadline;
+#endif
         thread->state = MINI_OS_THREAD_STATE_SUSPENDED;
         (void)mini_os_add_thread_to_ready_running_list(thread);
         if (state == MINI_OS_THREAD_STATE_RUNNING)
@@ -1290,10 +1274,31 @@ mini_os_err_t mini_os_thread_deadline_apply(mini_os_thread_t* thread, mini_os_ti
     }
     else
     {
-        thread->dl_deadline_inherit = deadline;
+        if (need_prio != MINI_OS_FALSE)
+            thread->priority = priority;
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+        if (need_dl != MINI_OS_FALSE)
+            thread->dl_deadline_inherit = deadline;
+#endif
     }
     mini_os_sched_lock_exit_all(irq);
     return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_thread_priority_apply(mini_os_thread_t* thread, mini_os_uint8_t priority)
+{
+    return mini_os_thread_sched_attrs_apply(thread, MINI_OS_TRUE, priority, MINI_OS_FALSE, 0);
+}
+
+#if MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE
+mini_os_err_t mini_os_thread_deadline_apply(mini_os_thread_t* thread, mini_os_tick_t deadline)
+{
+    return mini_os_thread_sched_attrs_apply(thread, MINI_OS_FALSE, 0u, MINI_OS_TRUE, deadline);
+}
+
+mini_os_err_t mini_os_thread_pi_apply(mini_os_thread_t* thread, mini_os_uint8_t priority, mini_os_tick_t deadline)
+{
+    return mini_os_thread_sched_attrs_apply(thread, MINI_OS_TRUE, priority, MINI_OS_TRUE, deadline);
 }
 #endif /* MINI_OS_THREAD_EDF || MINI_OS_THREAD_DEADLINE */
 
@@ -1700,8 +1705,20 @@ mini_os_err_t mini_os_thread_set_timeslice(mini_os_thread_t* thread, mini_os_tic
     if (thread == MINI_OS_NULL || tick < 0)
         return MINI_OS_ERR_INVAL;
     irq = mini_os_thread_lock_enter();
-    thread->init_tick_num = tick;
-    thread->remain_tick = tick;
+    for (;;)
+    {
+        mini_os_uint32_t core = (mini_os_uint32_t)thread->core_id;
+        mini_os_irq_t    s_irq = mini_os_sched_lock_enter_core(core);
+
+        if ((mini_os_uint32_t)thread->core_id == core)
+        {
+            thread->init_tick_num = tick;
+            thread->remain_tick = tick;
+            mini_os_sched_lock_exit_core(core, s_irq);
+            break;
+        }
+        mini_os_sched_lock_exit_core(core, s_irq);
+    }
     mini_os_thread_lock_exit(irq);
     return MINI_OS_OK;
 }
