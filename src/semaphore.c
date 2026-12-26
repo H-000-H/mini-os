@@ -30,39 +30,6 @@ MINI_OS_CONSTRUCTOR(MINI_OS_SEMAPHORE_REGISTRY_CONSTRUCTOR)
 void mini_os_semaphore_registry_init(void) { mini_os_list_init(&g_semaphore_list); }
 #endif
 
-/* Wake the oldest parked taker and hand it the unit directly. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_semaphore_wake_one(mini_os_semaphore_t* semaphore)
-{
-    mini_os_thread_t* thread;
-
-    if (mini_os_list_is_empty(&semaphore->wait_list))
-        return MINI_OS_FALSE;
-    thread = mini_os_container_of(semaphore->wait_list.next, mini_os_thread_t, wait_node);
-    mini_os_sync_wake_thread(thread, MINI_OS_TRUE);
-    return MINI_OS_TRUE;
-}
-
-/* Drain parked takers on destroy; settle static refs upfront so delete_static zeroes immediately. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_semaphore_kill_waiters(mini_os_semaphore_t* semaphore, mini_os_bool_t is_static)
-{
-    mini_os_list_t* node;
-    mini_os_list_t* next;
-    mini_os_bool_t  woken = MINI_OS_FALSE;
-    mini_os_bool_t  wake_code = (mini_os_obj_kill_error(&semaphore->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
-
-    for (node = semaphore->wait_list.next; node != &semaphore->wait_list; node = next)
-    {
-        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
-
-        next = node->next;
-        if (is_static != MINI_OS_FALSE)
-            mini_os_sync_wait_ref_detach(thread, &semaphore->obj);
-        mini_os_sync_wake_thread(thread, wake_code);
-        woken = MINI_OS_TRUE;
-    }
-    return woken;
-}
-
 /* Initialize descriptor fields and link into the name registry if enabled. */
 static mini_os_err_t mini_os_semaphore_init(mini_os_semaphore_t* semaphore, mini_os_uint16_t max_count, mini_os_uint16_t count, mini_os_bool_t heap_owned, const char* name)
 {
@@ -101,19 +68,7 @@ mini_os_semaphore_t* mini_os_semaphore_create(const char* name, mini_os_uint16_t
     return semaphore;
 }
 
-mini_os_semaphore_t* mini_os_binary_semaphore_create(const char* name)
-{
-    mini_os_semaphore_t* semaphore = (mini_os_semaphore_t*)mini_os_malloc(sizeof(mini_os_semaphore_t));
-
-    if (semaphore == MINI_OS_NULL)
-        return MINI_OS_NULL;
-    if (mini_os_semaphore_init(semaphore, 1u, 0u, MINI_OS_TRUE, name) != MINI_OS_OK)
-    {
-        (void)mini_os_free(semaphore);
-        return MINI_OS_NULL;
-    }
-    return semaphore;
-}
+mini_os_semaphore_t* mini_os_binary_semaphore_create(const char* name) { return mini_os_semaphore_create(name, 1u, 0u); }
 
 mini_os_semaphore_t* mini_os_semaphore_create_static(const char* name, mini_os_uint16_t max_count, mini_os_uint16_t count, mini_os_semaphore_t* semaphore)
 {
@@ -126,11 +81,7 @@ mini_os_semaphore_t* mini_os_semaphore_create_static(const char* name, mini_os_u
 
 mini_os_semaphore_t* mini_os_binary_semaphore_create_static(const char* name, mini_os_semaphore_t* semaphore)
 {
-    if (semaphore == MINI_OS_NULL)
-        return MINI_OS_NULL;
-    if (mini_os_semaphore_init(semaphore, 1u, 0u, MINI_OS_FALSE, name) != MINI_OS_OK)
-        return MINI_OS_NULL;
-    return semaphore;
+    return mini_os_semaphore_create_static(name, 1u, 0u, semaphore);
 }
 
 mini_os_err_t mini_os_semaphore_to_binary(mini_os_semaphore_t* semaphore)
@@ -193,20 +144,14 @@ mini_os_err_t mini_os_semaphore_to_counting(mini_os_semaphore_t* semaphore, mini
 static mini_os_err_t mini_os_semaphore_delete_common(mini_os_semaphore_t* semaphore, mini_os_bool_t is_static)
 {
     mini_os_irq_t  irq;
+    mini_os_err_t  err;
     mini_os_bool_t killed = MINI_OS_FALSE;
 
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (mini_os_obj_is_static(&semaphore->obj) != is_static)
-        return MINI_OS_ERR_NOTSUPP;
-#if MINI_OS_PERMISSION
-    {
-        mini_os_err_t perm_err = mini_os_permission_check_admin(&semaphore->obj);
-
-        if (perm_err != MINI_OS_OK)
-            return perm_err;
-    }
-#endif
+    err = mini_os_obj_delete_preflight(&semaphore->obj, is_static, MINI_OS_TRUE);
+    if (err != MINI_OS_OK)
+        return err;
 
     irq = mini_os_wait_lock_enter(&semaphore->obj);
     if (mini_os_obj_user_count(&semaphore->obj) > 1u && mini_os_obj_is_kill_enabled(&semaphore->obj) == MINI_OS_FALSE)
@@ -216,12 +161,15 @@ static mini_os_err_t mini_os_semaphore_delete_common(mini_os_semaphore_t* semaph
     }
     if (!mini_os_list_is_empty(&semaphore->wait_list))
     {
+        mini_os_bool_t wake_code;
+
         if (mini_os_obj_is_kill_enabled(&semaphore->obj) == MINI_OS_FALSE)
         {
             mini_os_wait_lock_exit(&semaphore->obj, irq);
             return MINI_OS_ERR_REJECT;
         }
-        killed = mini_os_semaphore_kill_waiters(semaphore, is_static);
+        wake_code = (mini_os_obj_kill_error(&semaphore->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
+        killed = mini_os_sync_kill_wait_list(&semaphore->obj, &semaphore->wait_list, is_static, wake_code);
     }
 #if MINI_OS_FIND_BY_NAME
     {
@@ -247,17 +195,8 @@ mini_os_err_t mini_os_semaphore_enable_kill(mini_os_semaphore_t* semaphore)
 {
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-#if MINI_OS_PERMISSION
-    {
-        mini_os_err_t perm_err = mini_os_permission_check_admin(&semaphore->obj);
-
-        if (perm_err != MINI_OS_OK)
-            return perm_err;
-    }
-#endif
     /* Report MINI_OS_ERR_DEAD to killed takers (matching queue and event group). */
-    mini_os_obj_enable_kill(&semaphore->obj);
-    return MINI_OS_OK;
+    return mini_os_obj_enable_kill_checked(&semaphore->obj, MINI_OS_TRUE, MINI_OS_FALSE);
 }
 
 mini_os_err_t mini_os_semaphore_get_count(mini_os_semaphore_t* semaphore, mini_os_uint16_t* count)
@@ -335,11 +274,31 @@ mini_os_err_t mini_os_semaphore_take(mini_os_semaphore_t* semaphore, mini_os_tic
 
 mini_os_err_t mini_os_semaphore_try_take(mini_os_semaphore_t* semaphore) { return mini_os_semaphore_take(semaphore, 0); }
 
-mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
+static mini_os_err_t mini_os_semaphore_give_locked(mini_os_semaphore_t* semaphore, mini_os_bool_t allow_preempt)
 {
     mini_os_bool_t woken;
-    mini_os_irq_t  irq;
+    mini_os_irq_t  irq = mini_os_wait_lock_enter(&semaphore->obj);
 
+    woken = mini_os_sync_wake_one(&semaphore->wait_list);
+    if (woken != MINI_OS_FALSE)
+    {
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
+        if (allow_preempt != MINI_OS_FALSE)
+            (void)mini_os_schedule_preempt();
+        return MINI_OS_OK;
+    }
+    if (semaphore->count >= semaphore->max_count)
+    {
+        mini_os_wait_lock_exit(&semaphore->obj, irq);
+        return MINI_OS_ERR_BUSY;
+    }
+    semaphore->count++;
+    mini_os_wait_lock_exit(&semaphore->obj, irq);
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
+{
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 #if MINI_OS_MPU
@@ -354,30 +313,11 @@ mini_os_err_t mini_os_semaphore_give(mini_os_semaphore_t* semaphore)
             return perm_err;
     }
 #endif
-
-    irq = mini_os_wait_lock_enter(&semaphore->obj);
-    woken = mini_os_semaphore_wake_one(semaphore);
-    if (woken != MINI_OS_FALSE)
-    {
-        mini_os_wait_lock_exit(&semaphore->obj, irq);
-        (void)mini_os_schedule_preempt();
-        return MINI_OS_OK;
-    }
-    if (semaphore->count >= semaphore->max_count)
-    {
-        mini_os_wait_lock_exit(&semaphore->obj, irq);
-        return MINI_OS_ERR_BUSY;
-    }
-    semaphore->count++;
-    mini_os_wait_lock_exit(&semaphore->obj, irq);
-    return MINI_OS_OK;
+    return mini_os_semaphore_give_locked(semaphore, MINI_OS_TRUE);
 }
 
 mini_os_err_t mini_os_semaphore_give_isr(mini_os_semaphore_t* semaphore)
 {
-    mini_os_bool_t woken;
-    mini_os_irq_t  irq;
-
     if (semaphore == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 #if MINI_OS_PERMISSION
@@ -388,22 +328,7 @@ mini_os_err_t mini_os_semaphore_give_isr(mini_os_semaphore_t* semaphore)
             return perm_err;
     }
 #endif
-
-    irq = mini_os_wait_lock_enter(&semaphore->obj);
-    woken = mini_os_semaphore_wake_one(semaphore);
-    if (woken != MINI_OS_FALSE)
-    {
-        mini_os_wait_lock_exit(&semaphore->obj, irq);
-        return MINI_OS_OK;
-    }
-    if (semaphore->count >= semaphore->max_count)
-    {
-        mini_os_wait_lock_exit(&semaphore->obj, irq);
-        return MINI_OS_ERR_BUSY;
-    }
-    semaphore->count++;
-    mini_os_wait_lock_exit(&semaphore->obj, irq);
-    return MINI_OS_OK;
+    return mini_os_semaphore_give_locked(semaphore, MINI_OS_FALSE);
 }
 
 #if MINI_OS_FIND_BY_NAME

@@ -67,56 +67,31 @@ static void mini_os_event_rebuild_registered(mini_os_event_t* event)
     event->registered_bits = bits;
 }
 
-/* Drain parked waiters on destroy; clear wait_mask and settle static refs upfront. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_event_kill_waiters(mini_os_event_t* event, mini_os_bool_t is_static)
-{
-    mini_os_list_t* node;
-    mini_os_list_t* next;
-    mini_os_bool_t  woken = MINI_OS_FALSE;
-    mini_os_bool_t  wake_code = (mini_os_obj_kill_error(&event->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
-
-    for (node = event->wait_list.next; node != &event->wait_list; node = next)
-    {
-        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
-
-        next = node->next;
-        thread->wait_mask = 0u;
-        if (is_static != MINI_OS_FALSE)
-            mini_os_sync_wait_ref_detach(thread, &event->obj);
-        mini_os_sync_wake_thread(thread, wake_code);
-        woken = MINI_OS_TRUE;
-    }
-    return woken;
-}
-
 /* Shared heap/static teardown. Refuses in-flight users or parked waiters unless kill is armed. */
 static mini_os_err_t mini_os_event_delete_common(mini_os_event_t* event, mini_os_bool_t is_static)
 {
     mini_os_irq_t  irq;
+    mini_os_err_t  err;
     mini_os_bool_t killed = MINI_OS_FALSE;
 
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (mini_os_obj_is_static(&event->obj) != is_static)
-        return MINI_OS_ERR_NOTSUPP;
-#if MINI_OS_PERMISSION
-    {
-        mini_os_err_t perm_err = mini_os_permission_check_admin(&event->obj);
-
-        if (perm_err != MINI_OS_OK)
-            return perm_err;
-    }
-#endif
+    err = mini_os_obj_delete_preflight(&event->obj, is_static, MINI_OS_TRUE);
+    if (err != MINI_OS_OK)
+        return err;
 
     irq = mini_os_wait_lock_enter(&event->obj);
     if (mini_os_obj_user_count(&event->obj) > 1u)
     {
+        mini_os_bool_t wake_code;
+
         if (mini_os_obj_is_kill_enabled(&event->obj) == MINI_OS_FALSE)
         {
             mini_os_wait_lock_exit(&event->obj, irq);
             return MINI_OS_ERR_REJECT;
         }
-        killed = mini_os_event_kill_waiters(event, is_static);
+        wake_code = (mini_os_obj_kill_error(&event->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
+        killed = mini_os_sync_kill_wait_list(&event->obj, &event->wait_list, is_static, wake_code);
     }
     event->registered_bits = 0u;
     (void)mini_os_obj_request_destroy(&event->obj, event, sizeof(mini_os_event_t));
@@ -135,16 +110,7 @@ mini_os_err_t mini_os_event_enable_kill(mini_os_event_t* event)
 {
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-#if MINI_OS_PERMISSION
-    {
-        mini_os_err_t perm_err = mini_os_permission_check_admin(&event->obj);
-
-        if (perm_err != MINI_OS_OK)
-            return perm_err;
-    }
-#endif
-    mini_os_obj_enable_kill(&event->obj);
-    return MINI_OS_OK;
+    return mini_os_obj_enable_kill_checked(&event->obj, MINI_OS_TRUE, MINI_OS_FALSE);
 }
 
 /* Test whether current bits satisfy mask under WHOLE or OR mode. */
@@ -337,13 +303,7 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
     if (err != MINI_OS_OK)
         return err;
     self = mini_os_thread_get_current();
-    if (timeout_tick > 0 && timeout_tick != (mini_os_tick_t)-1)
-    {
-        mini_os_tick_t now = 0;
-
-        (void)mini_os_get_tick(&now);
-        deadline = (mini_os_uint32_t)now + (mini_os_uint32_t)timeout_tick;
-    }
+    deadline = mini_os_deadline_start(timeout_tick);
 
     for (;;)
     {
@@ -387,19 +347,13 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
         event->registered_bits |= mask;
         parked = MINI_OS_TRUE;
         {
-            mini_os_tick_t wait_ticks = timeout_tick;
+            mini_os_tick_t wait_ticks;
 
-            if (timeout_tick != (mini_os_tick_t)-1)
+            if (mini_os_deadline_remain(timeout_tick, deadline, &wait_ticks) == MINI_OS_FALSE)
             {
-                mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-                if (remain == 0u)
-                {
-                    mini_os_wait_lock_exit(&event->obj, irq);
-                    err = MINI_OS_ERR_TIMEOUT;
-                    break;
-                }
-                wait_ticks = (mini_os_tick_t)remain;
+                mini_os_wait_lock_exit(&event->obj, irq);
+                err = MINI_OS_ERR_TIMEOUT;
+                break;
             }
             err = mini_os_sync_wait_park_ex(&event->wait_list, mask, wait_ticks, irq, &event->obj, event, MINI_OS_NULL, sizeof(mini_os_event_t), &ref_held);
 #if MINI_OS_PERMISSION

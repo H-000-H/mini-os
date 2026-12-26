@@ -16,6 +16,7 @@
     .extern mini_os_current_threads
 #if MINI_OS_SMP
     .extern mini_os_port_core_id
+    .extern mini_os_schedule_switch_core
 #endif
     .extern mini_os_schedule_switch
     .extern g_svc_cb
@@ -24,6 +25,8 @@
     .extern mini_os_yield_trigger
 #if MINI_OS_MPU
     .extern mini_os_mpu_memmanage_c
+    .extern __mini_os_syscalls_start
+    .extern __mini_os_syscalls_end
     .weak   Fault_Handler
 #endif
     .equ    MINI_OS_EXC_RETURN_THREAD_PSP, 0xFFFFFFFD  @ Return to Thread mode using PSP
@@ -38,29 +41,67 @@
 #endif
     .text
 
-@ Interrupt masking: BASEPRI (M3/M4/M7 when configured) or PRIMASK (default / M0).
+@ Shared IRQ mask macros: BASEPRI (M3/M4/M7 when configured) or PRIMASK (default / M0).
+.macro irq_mask_enter tmp
+#if MINI_OS_IRQ_USE_BASEPRI
+    ldr     \tmp, =MINI_OS_IRQ_BASEPRI_THRESHOLD
+    msr     basepri, \tmp
+#else
+    cpsid   i
+#endif
+.endm
+
+.macro irq_mask_exit tmp
+#if MINI_OS_IRQ_USE_BASEPRI
+    movs    \tmp, #0                @ BASEPRI = 0 unmasks all priorities
+    msr     basepri, \tmp
+#else
+    cpsie   i
+#endif
+.endm
+
+@ Restore thread state from r0 (thread->sp) onto PSP; leaves FPU flag in r3 when FPU active.
+.macro restore_thread_ctx
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
+    ldmia   r0!, {r4-r7}            @ r8-r11 slot first, then r4-r7
+    mov     r8, r4
+    mov     r9, r5
+    mov     r10, r6
+    mov     r11, r7
+    ldmia   r0!, {r4-r7}
+#else
+#if MINI_OS_MPU
+    ldmia   r0!, {r3}               @ Restore saved CONTROL (preserve SPSEL=1, mask out FPCA)
+    and     r3, r3, #3
+    orr     r3, r3, #2
+    msr     control, r3
+    isb
+#endif
+#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
+    ldmia   r0!, {r3}               @ r3 = saved FP flag (0 = basic, 1 = extended FP frame)
+    cmp     r3, #0
+    it      ne
+    vldmiane r0!, {s16-s31}
+#endif
+    ldmia   r0!, {r4-r11}
+#endif
+    msr     psp, r0
+    isb
+.endm
+
+@ Interrupt masking entry points.
     .global mini_os_irq_disable
     .thumb_func
     .type mini_os_irq_disable, %function
 mini_os_irq_disable:
-#if MINI_OS_IRQ_USE_BASEPRI
-    ldr     r0, =MINI_OS_IRQ_BASEPRI_THRESHOLD
-    msr     basepri, r0
-#else
-    cpsid   i
-#endif
+    irq_mask_enter r0
     bx      lr
 
     .global mini_os_irq_enable
     .thumb_func
     .type mini_os_irq_enable, %function
 mini_os_irq_enable:
-#if MINI_OS_IRQ_USE_BASEPRI
-    movs    r0, #0                  @ BASEPRI = 0 unmasks all priorities
-    msr     basepri, r0
-#else
-    cpsie   i
-#endif
+    irq_mask_exit r0
     bx      lr
 
     .global mini_os_irq_save
@@ -93,12 +134,7 @@ mini_os_irq_restore:
     .thumb_func
     .type pendsv_handler, %function
 pendsv_handler:
-#if MINI_OS_IRQ_USE_BASEPRI
-    ldr     r0, =MINI_OS_IRQ_BASEPRI_THRESHOLD
-    msr     basepri, r0
-#else
-    cpsid   i
-#endif
+    irq_mask_enter r0
     mrs     r0, psp
 
 #if MINI_OS_SMP
@@ -141,12 +177,10 @@ pendsv_handler:
     stmdb   r0!, {r4-r11}
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     @ EXC_RETURN bit 4 == 0 indicates active FP context: push s16-s31 and a 1/0 flag word.
+    movs    r3, #0
     tst     lr, #0x10
-    it      eq
+    itt     eq
     vstmdbeq r0!, {s16-s31}
-    mov     r3, #0
-    tst     lr, #0x10
-    it      eq
     moveq   r3, #1
     stmdb   r0!, {r3}
 #endif
@@ -158,6 +192,23 @@ pendsv_handler:
     str     r0, [r1]                @ current->sp = r0
 
 .Lskip_save:
+#if MINI_OS_SMP
+    @ Recover core_id from r2 = &mini_os_current_threads[core_id] to avoid a second core_id lookup in C.
+    ldr     r0, =mini_os_current_threads
+    subs    r0, r2, r0
+    lsrs    r0, r0, #2
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
+    mov     r3, lr
+    push    {r2, r3}
+    bl      mini_os_schedule_switch_core
+    pop     {r2, r3}
+    mov     lr, r3
+#else
+    push    {r2, lr}
+    bl      mini_os_schedule_switch_core
+    pop     {r2, lr}
+#endif
+#else
 #if MINI_OS_ARCH == MINI_OS_ARCH_M0
     @ ARMv6-M POP cannot write LR; stage EXC_RETURN in r3 across C call.
     mov     r3, lr
@@ -165,44 +216,17 @@ pendsv_handler:
     bl      mini_os_schedule_switch
     pop     {r2, r3}
     mov     lr, r3
-#elif MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
-    push    {r2, r3, lr}
-    bl      mini_os_schedule_switch
-    pop     {r2, r3, lr}
 #else
     push    {r2, lr}
     bl      mini_os_schedule_switch
     pop     {r2, lr}
 #endif
+#endif
 
     ldr     r1, [r2]
     ldr     r0, [r1]                @ r0 = next->sp
 
-#if MINI_OS_ARCH == MINI_OS_ARCH_M0
-    ldmia   r0!, {r4-r7}            @ r8-r11 slot first, then r4-r7
-    mov     r8, r4
-    mov     r9, r5
-    mov     r10, r6
-    mov     r11, r7
-    ldmia   r0!, {r4-r7}
-#else
-#if MINI_OS_MPU
-    ldmia   r0!, {r3}               @ Restore saved CONTROL (preserve SPSEL=1, mask out FPCA)
-    and     r3, r3, #3
-    orr     r3, r3, #2
-    msr     control, r3
-    isb
-#endif
-#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
-    ldmia   r0!, {r3}               @ r3 = saved FP flag
-    cmp     r3, #0
-    it      ne
-    vldmiane r0!, {s16-s31}
-#endif
-    ldmia   r0!, {r4-r11}
-#endif
-    msr     psp, r0
-    isb
+    restore_thread_ctx
 
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
     orr     lr, lr, #0x10           @ EXC_RETURN bit 4: 1 = basic frame, 0 = extended FP frame
@@ -220,12 +244,7 @@ pendsv_handler:
 #else
     orr     lr, lr, #4
 #endif
-#if MINI_OS_IRQ_USE_BASEPRI
-    movs    r0, #0
-    msr     basepri, r0
-#else
-    cpsie   i
-#endif
+    irq_mask_exit r0
     bx      lr
 
 @ Launch the first thread via fake exception return onto PSP.
@@ -244,31 +263,7 @@ mini_os_start_first_thread:
     ldr     r0, [r2]
     ldr     r0, [r0]
 
-#if MINI_OS_ARCH == MINI_OS_ARCH_M0
-    ldmia   r0!, {r4-r7}
-    mov     r8, r4
-    mov     r9, r5
-    mov     r10, r6
-    mov     r11, r7
-    ldmia   r0!, {r4-r7}
-#else
-#if MINI_OS_MPU
-    ldmia   r0!, {r3}               @ Initial CONTROL (2 = priv, 3 = unpriv)
-    and     r3, r3, #3
-    orr     r3, r3, #2
-    msr     control, r3
-    isb
-#endif
-#if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
-    ldmia   r0!, {r3}               @ Initial FP flag is 0
-    cmp     r3, #0
-    it      ne
-    vldmiane r0!, {s16-s31}
-#endif
-    ldmia   r0!, {r4-r11}
-#endif
-    msr     psp, r0
-    isb
+    restore_thread_ctx
 
 #if MINI_OS_ARCH == MINI_OS_ARCH_M0
     @ ARMv6-M lacks literal load to high regs; synthesize Thread/PSP EXC_RETURN in r0.
@@ -399,6 +394,7 @@ mini_os_set_control:
     .type mini_os_port_in_isr, %function
 mini_os_port_in_isr:
     mrs     r0, ipsr
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
     cmp     r0, #0
     beq     .Lnot_in_isr
     movs    r0, #1
@@ -406,6 +402,12 @@ mini_os_port_in_isr:
 .Lnot_in_isr:
     movs    r0, #0
     bx      lr
+#else
+    cmp     r0, #0
+    it      ne
+    movne   r0, #1
+    bx      lr
+#endif
 
 #if MINI_OS_MPU
     .global mini_os_svc_raise_privilege
@@ -416,7 +418,8 @@ mini_os_svc_raise_privilege:
     bx      lr
 #endif
 
-@ SVC entry: pass active stack frame (r0), g_svc_cb (r1), and g_svc_arg (r2) to C.
+@ SVC entry: fast-path privilege elevation for validated .mini_os_syscalls callers;
+@ falls back to g_svc_cb / mini_os_svc_dispatch for custom SVC numbers.
     .global svc_handler
     .thumb_func
     .type svc_handler, %function
@@ -435,6 +438,26 @@ svc_handler:
 .Luse_msp:
     mrs     r0, msp
 .Lsvc_done:
+#if MINI_OS_MPU
+    ldr     r1, [r0, #24]           @ stacked PC
+    ldrb    r1, [r1, #-2]           @ Thumb SVC imm8 byte
+    cmp     r1, #MINI_OS_SVC_RAISE_PRIVILEGE
+    bne     .Lsvc_slow
+    ldr     r1, [r0, #20]           @ stacked LR (caller of mini_os_svc_raise_privilege)
+    bic     r1, r1, #1
+    ldr     r2, =__mini_os_syscalls_start
+    cmp     r1, r2
+    blo     .Lsvc_deny
+    ldr     r2, =__mini_os_syscalls_end
+    cmp     r1, r2
+    bhs     .Lsvc_deny
+    movs    r1, #MINI_OS_CONTROL_REGISTER_PSP_PRIVILEGE
+    msr     control, r1
+    isb
+.Lsvc_deny:
+    bx      lr
+.Lsvc_slow:
+#endif
     ldr     r1, =g_svc_cb
     ldr     r1, [r1]
     ldr     r2, =g_svc_arg
@@ -526,27 +549,32 @@ mini_os_icache_disable:
     isb
     bx      lr
 
+@ Maintain cache lines covering [r0, r0 + r1) via SCB register in r3.
+.macro cache_maint_by_addr_r3
+    cbz     r1, 2f
+    bic     r2, r0, #(MINI_OS_CACHE_LINE_BYTES - 1) @ Align start down to cache line
+    subs    r0, r0, r2
+    adds    r1, r1, r0
+    dsb
+1:
+    cmp     r1, #0
+    ble     3f
+    str     r2, [r3]
+    add     r2, r2, #MINI_OS_CACHE_LINE_BYTES
+    sub     r1, r1, #MINI_OS_CACHE_LINE_BYTES
+    b       1b
+3:
+    dsb
+    isb
+2:
+.endm
+
     .global mini_os_icache_invalidate_by_addr
     .thumb_func
     .type mini_os_icache_invalidate_by_addr, %function
 mini_os_icache_invalidate_by_addr:
-    cbz     r1, .Licache_noop
-    bic     r2, r0, #(MINI_OS_CACHE_LINE_BYTES - 1) @ Align start down to cache line
-    subs    r3, r0, r2
-    adds    r1, r1, r3
-    dsb
     ldr     r3, =SCB_ICIMVAU
-.Licache_line:
-    cmp     r1, #0
-    ble     .Licache_done
-    str     r2, [r3]
-    add     r2, r2, #MINI_OS_CACHE_LINE_BYTES
-    sub     r1, r1, #MINI_OS_CACHE_LINE_BYTES
-    b       .Licache_line
-.Licache_done:
-    dsb
-    isb
-.Licache_noop:
+    cache_maint_by_addr_r3
     bx      lr
 
 @ Iterate all L1 D-cache sets/ways and write set/way command to register in \reg (DCISW or DCCISW).
@@ -631,22 +659,7 @@ mini_os_dcache_ops:
 .Ldcache_ops_inv:
     ldr     r3, =SCB_DCIMVAC
 .Ldcache_ops_run:
-    cbz     r1, .Ldcache_ops_noop
-    bic     r2, r0, #(MINI_OS_CACHE_LINE_BYTES - 1) @ Align start down to cache line
-    subs    r0, r0, r2
-    adds    r1, r1, r0
-    dsb
-.Ldcache_ops_line:
-    cmp     r1, #0
-    ble     .Ldcache_ops_done
-    str     r2, [r3]
-    add     r2, r2, #MINI_OS_CACHE_LINE_BYTES
-    sub     r1, r1, #MINI_OS_CACHE_LINE_BYTES
-    b       .Ldcache_ops_line
-.Ldcache_ops_done:
-    dsb
-    isb
-.Ldcache_ops_noop:
+    cache_maint_by_addr_r3
     movs    r0, #0
     bx      lr
 #endif /* MINI_OS_ARCH == MINI_OS_ARCH_M7 */

@@ -150,6 +150,9 @@ mini_os_uint32_t mini_os_schedule_pick_core(mini_os_uint32_t cpu_mask, mini_os_b
  */
 mini_os_err_t mini_os_schedule_migrate_locked(mini_os_thread_t* thread, mini_os_uint32_t dst_core, mini_os_bool_t stamp_cooldown);
 
+mini_os_err_t mini_os_schedule_switch_core(mini_os_uint32_t core);
+mini_os_err_t mini_os_schedule_switch(void);
+
 /**
  * @brief Trigger an immediate context switch from thread context
  * @return MINI_OS_OK
@@ -281,6 +284,14 @@ void mini_os_sync_wait_ref_drop_all(mini_os_thread_t* thread);
 void mini_os_sync_wake_thread(mini_os_thread_t* thread, mini_os_bool_t succeeded);
 
 /**
+ * @brief Wake the oldest thread parked on a sync wait list
+ * @param[in] wait_list Wait list to inspect
+ * @return MINI_OS_TRUE if a waiter was woken
+ * @note Caller must hold the object's wait lock.
+ */
+mini_os_bool_t mini_os_sync_wake_one(mini_os_list_t* wait_list);
+
+/**
  * @brief Wake every thread parked on a sync wait list
  * @param[in] wait_list Wait list to drain
  * @param[in] succeeded Wake status stored on each thread
@@ -288,6 +299,12 @@ void mini_os_sync_wake_thread(mini_os_thread_t* thread, mini_os_bool_t succeeded
  * @note Caller must hold the IRQ lock.
  */
 mini_os_bool_t mini_os_sync_wake_all(mini_os_list_t* wait_list, mini_os_bool_t succeeded);
+
+/**
+ * @brief Drain and wake every waiter on kill-enabled destroy, detaching static wait refs upfront
+ * @note Caller must hold the object's wait lock.
+ */
+mini_os_bool_t mini_os_sync_kill_wait_list(mini_os_obj_t* obj, mini_os_list_t* wait_list, mini_os_bool_t detach_static, mini_os_bool_t wake_code);
 
 /** @brief Return highest ready priority on @p cpu (lowest bit index), or MINI_OS_PRIORITY if none */
 MINI_OS_STATIC_INLINE mini_os_uint8_t mini_os_cpu_highest_priority(const mini_os_cpu_sched_t* cpu)
@@ -328,6 +345,33 @@ mini_os_err_t mini_os_get_tick(mini_os_tick_t* tick);
  * @return Remaining ticks, or 0 if deadline has arrived or passed
  */
 mini_os_uint32_t mini_os_tick_until(mini_os_uint32_t deadline);
+
+/** @brief Capture an absolute timeout deadline when timeout_tick is finite and positive. */
+MINI_OS_STATIC_INLINE mini_os_uint32_t mini_os_deadline_start(mini_os_tick_t timeout_tick)
+{
+    mini_os_tick_t now = 0;
+
+    if (timeout_tick <= 0 || timeout_tick == MINI_OS_WAIT_FOREVER)
+        return 0u;
+    (void)mini_os_get_tick(&now);
+    return (mini_os_uint32_t)now + (mini_os_uint32_t)timeout_tick;
+}
+
+/** @brief Compute remaining wait ticks toward deadline; returns MINI_OS_FALSE once expired. */
+MINI_OS_STATIC_INLINE mini_os_bool_t mini_os_deadline_remain(mini_os_tick_t timeout_tick, mini_os_uint32_t deadline, mini_os_tick_t* out_wait)
+{
+    if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
+    {
+        mini_os_uint32_t remain = mini_os_tick_until(deadline);
+
+        if (remain == 0u)
+            return MINI_OS_FALSE;
+        *out_wait = (mini_os_tick_t)remain;
+        return MINI_OS_TRUE;
+    }
+    *out_wait = timeout_tick;
+    return MINI_OS_TRUE;
+}
 
 #if MINI_OS_TICK_WHEEL_OPT
 /**

@@ -101,6 +101,15 @@ MINI_OS_STATIC_INLINE mini_os_irq_t mini_os_hook_lock_enter(void) { return mini_
 MINI_OS_STATIC_INLINE void          mini_os_hook_lock_exit(mini_os_irq_t irq_level) { mini_os_irq_restore(irq_level); }
 #endif /* MINI_OS_SMP */
 
+#if MINI_OS_PERMISSION
+struct mini_os_mutex;
+mini_os_err_t mini_os_permission_check_admin(const mini_os_obj_t* obj);
+mini_os_err_t mini_os_guarded_lock_enter(struct mini_os_mutex* lock, mini_os_obj_t* obj, void* storage, void* aux_free, mini_os_size_t size, mini_os_tick_t timeout_tick, mini_os_bool_t* out_ref_held);
+void          mini_os_guarded_lock_leave(struct mini_os_mutex* lock);
+mini_os_err_t mini_os_guarded_digest_sign(const void* base, mini_os_size_t size, mini_os_uint8_t verify_mode, void* digest, mini_os_bool_t* io_digest_valid);
+mini_os_err_t mini_os_guarded_digest_verify(const void* base, mini_os_size_t size, mini_os_uint8_t verify_mode, mini_os_bool_t digest_valid, const void* saved_digest);
+#endif
+
 /** Allow destroy to wake parked waiters with MINI_OS_ERR_DEAD. */
 MINI_OS_STATIC_INLINE void mini_os_obj_enable_kill(mini_os_obj_t* obj)
 {
@@ -117,6 +126,41 @@ MINI_OS_STATIC_INLINE void mini_os_obj_enable_kill_reports_timeout(mini_os_obj_t
 
     obj->obj_flags |= (mini_os_uint8_t)(MINI_OS_OBJ_FLAG_KILL | MINI_OS_OBJ_FLAG_TIMEOUT);
     mini_os_wait_lock_exit(obj, irq);
+}
+
+/** Validate admin permission (optional) and enable kill-on-destroy for a non-NULL object. */
+MINI_OS_STATIC_INLINE mini_os_err_t mini_os_obj_enable_kill_checked(mini_os_obj_t* obj, mini_os_bool_t check_perm, mini_os_bool_t report_timeout)
+{
+#if MINI_OS_PERMISSION
+    if (check_perm != MINI_OS_FALSE)
+    {
+        mini_os_err_t perm_err = mini_os_permission_check_admin(obj);
+
+        if (perm_err != MINI_OS_OK)
+            return perm_err;
+    }
+#else
+    (void)check_perm;
+#endif
+    if (report_timeout != MINI_OS_FALSE)
+        mini_os_obj_enable_kill_reports_timeout(obj);
+    else
+        mini_os_obj_enable_kill(obj);
+    return MINI_OS_OK;
+}
+
+/** Validate heap/static storage polarity and optional admin permission before teardown. */
+MINI_OS_STATIC_INLINE mini_os_err_t mini_os_obj_delete_preflight(mini_os_obj_t* obj, mini_os_bool_t is_static, mini_os_bool_t check_perm)
+{
+    if (mini_os_obj_is_static(obj) != is_static)
+        return MINI_OS_ERR_NOTSUPP;
+#if MINI_OS_PERMISSION
+    if (check_perm != MINI_OS_FALSE)
+        return mini_os_permission_check_admin(obj);
+#else
+    (void)check_perm;
+#endif
+    return MINI_OS_OK;
 }
 
 /** Acquire an in-flight reference; returns MINI_OS_ERR_REJECT once destroy is requested. */

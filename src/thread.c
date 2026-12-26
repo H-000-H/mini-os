@@ -595,29 +595,62 @@ mini_os_err_t mini_os_thread_resume(mini_os_thread_t* thread)
     return MINI_OS_OK;
 }
 
+/* Align stack bytes (or round up to power-of-two when mpu_pow2 is set) and allocate TCB + stack pair. */
+static mini_os_bool_t mini_os_thread_alloc_pair(mini_os_uint32_t stack_size, mini_os_bool_t mpu_pow2, mini_os_size_t* out_aligned, mini_os_thread_t** out_thread, mini_os_uint32_t** out_stack)
+{
+    mini_os_size_t    aligned;
+    mini_os_thread_t* thread;
+    mini_os_uint32_t* stack;
+
+#if MINI_OS_MPU
+    if (mpu_pow2 != MINI_OS_FALSE)
+    {
+        if (stack_size < MINI_OS_THREAD_MIN_STACK_SIZE)
+            stack_size = MINI_OS_THREAD_MIN_STACK_SIZE;
+        aligned = mini_os_mpu_align_size(stack_size);
+    }
+    else
+#else
+    (void)mpu_pow2;
+#endif
+    {
+        aligned = MINI_OS_STACK_ALIGN_UP(stack_size);
+    }
+    if (aligned < stack_size)
+        return MINI_OS_FALSE;
+
+    thread = (mini_os_thread_t*)mini_os_malloc(sizeof(mini_os_thread_t));
+    if (thread == MINI_OS_NULL)
+        return MINI_OS_FALSE;
+
+#if MINI_OS_MPU
+    stack = (mpu_pow2 != MINI_OS_FALSE) ? (mini_os_uint32_t*)mini_os_malloc_aligned(aligned, aligned) : (mini_os_uint32_t*)mini_os_malloc(aligned);
+#else
+    stack = (mini_os_uint32_t*)mini_os_malloc(aligned);
+#endif
+    if (stack == MINI_OS_NULL)
+    {
+        (void)mini_os_free(thread);
+        return MINI_OS_FALSE;
+    }
+
+    *out_aligned = aligned;
+    *out_thread = thread;
+    *out_stack = stack;
+    return MINI_OS_TRUE;
+}
+
 mini_os_thread_t* mini_os_thread_create_affinity(const char* name, mini_os_uint32_t stack_size, mini_os_uint8_t priority, void (*entry)(void*), void* param, mini_os_uint32_t cpu_mask)
 {
     mini_os_thread_t* thread;
     mini_os_uint32_t* stack;
-    mini_os_uint32_t  aligned;
+    mini_os_size_t    aligned;
     mini_os_uint32_t  valid_mask = cpu_mask & MINI_OS_CPU_AFFINITY_ALL;
 
     if (stack_size == 0 || priority >= MINI_OS_PRIORITY || !entry || valid_mask == 0u)
         return MINI_OS_NULL;
-    aligned = (mini_os_uint32_t)MINI_OS_STACK_ALIGN_UP(stack_size);
-    if (aligned < stack_size)
+    if (mini_os_thread_alloc_pair(stack_size, MINI_OS_FALSE, &aligned, &thread, &stack) == MINI_OS_FALSE)
         return MINI_OS_NULL;
-
-    thread = (mini_os_thread_t*)mini_os_malloc(sizeof(mini_os_thread_t));
-    if (thread == MINI_OS_NULL)
-        return MINI_OS_NULL;
-
-    stack = (mini_os_uint32_t*)mini_os_malloc(aligned);
-    if (stack == MINI_OS_NULL)
-    {
-        mini_os_free(thread);
-        return MINI_OS_NULL;
-    }
 
     if (mini_os_thread_init(thread, name, aligned, priority, entry, param, stack) != MINI_OS_OK)
     {
@@ -668,22 +701,8 @@ mini_os_thread_t* mini_os_thread_create_unprivileged(const char* name, mini_os_u
 
     if (stack_size == 0u || priority >= MINI_OS_PRIORITY || entry == MINI_OS_NULL)
         return MINI_OS_NULL;
-    if (stack_size < MINI_OS_THREAD_MIN_STACK_SIZE)
-        stack_size = MINI_OS_THREAD_MIN_STACK_SIZE;
-    aligned = mini_os_mpu_align_size(stack_size);
-    if (aligned < stack_size)
+    if (mini_os_thread_alloc_pair(stack_size, MINI_OS_TRUE, &aligned, &thread, &stack) == MINI_OS_FALSE)
         return MINI_OS_NULL;
-
-    thread = (mini_os_thread_t*)mini_os_malloc(sizeof(mini_os_thread_t));
-    if (thread == MINI_OS_NULL)
-        return MINI_OS_NULL;
-
-    stack = (mini_os_uint32_t*)mini_os_malloc_aligned(aligned, aligned);
-    if (stack == MINI_OS_NULL)
-    {
-        (void)mini_os_free(thread);
-        return MINI_OS_NULL;
-    }
 
     if (mini_os_thread_init(thread, name, aligned, priority, entry, param, stack) != MINI_OS_OK ||
         mini_os_thread_configure_unprivileged(thread, (mini_os_uint32_t)aligned, entry, param, stack) != MINI_OS_OK)
@@ -1486,27 +1505,15 @@ mini_os_thread_t* mini_os_deadline_thread_create_affinity(const char* name, mini
 {
     mini_os_thread_t* thread;
     mini_os_uint32_t* stack;
-    mini_os_uint32_t  aligned;
+    mini_os_size_t    aligned;
     mini_os_uint32_t  valid_mask = cpu_mask & MINI_OS_CPU_AFFINITY_ALL;
 
     if (stack_size == 0 || !entry || valid_mask == 0u)
         return MINI_OS_NULL;
     if (mini_os_dl_params_valid(runtime, deadline, period) == MINI_OS_FALSE)
         return MINI_OS_NULL;
-    aligned = (mini_os_uint32_t)MINI_OS_STACK_ALIGN_UP(stack_size);
-    if (aligned < stack_size)
+    if (mini_os_thread_alloc_pair(stack_size, MINI_OS_FALSE, &aligned, &thread, &stack) == MINI_OS_FALSE)
         return MINI_OS_NULL;
-
-    thread = (mini_os_thread_t*)mini_os_malloc(sizeof(mini_os_thread_t));
-    if (thread == MINI_OS_NULL)
-        return MINI_OS_NULL;
-
-    stack = (mini_os_uint32_t*)mini_os_malloc(aligned);
-    if (stack == MINI_OS_NULL)
-    {
-        mini_os_free(thread);
-        return MINI_OS_NULL;
-    }
 
     if (mini_os_thread_init(thread, name, aligned, MINI_OS_DL_THREAD_PRIORITY, entry, parameter, stack) != MINI_OS_OK ||
         mini_os_deadline_thread_init(thread, runtime, deadline, period) != MINI_OS_OK ||

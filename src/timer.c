@@ -387,18 +387,22 @@ static mini_os_err_t timer_init(mini_os_timer_t* timer, const char* name, mini_o
     return MINI_OS_OK;
 }
 
-mini_os_timer_t* mini_os_timer_create(const char* name, mini_os_timer_callback cb, void* arg, mini_os_tick_t trigger_tick, mini_os_uint8_t trigger_num, mini_os_uint8_t trigger_mode)
+/* Shared heap/static timer allocation + initialization helper. */
+static mini_os_timer_t* timer_create_common(const char* name, mini_os_timer_callback cb, void* arg, mini_os_tick_t init_delay, mini_os_tick_t period, mini_os_uint16_t slack_tick, mini_os_uint8_t flag, mini_os_timer_t* static_buf)
 {
     mini_os_timer_t* timer;
-    mini_os_uint8_t  flag;
 
-    if (cb == MINI_OS_NULL || trigger_tick <= 0 || timer_selectors_valid(trigger_num, trigger_mode) == MINI_OS_FALSE)
-        return MINI_OS_NULL;
+    if (static_buf != MINI_OS_NULL)
+    {
+        if (timer_init(static_buf, name, cb, arg, init_delay, period, slack_tick, flag, MINI_OS_FALSE) != MINI_OS_OK)
+            return MINI_OS_NULL;
+        return static_buf;
+    }
+
     timer = (mini_os_timer_t*)mini_os_malloc(sizeof(mini_os_timer_t));
     if (timer == MINI_OS_NULL)
         return MINI_OS_NULL;
-    flag = (mini_os_uint8_t)(trigger_num | trigger_mode);
-    if (timer_init(timer, name, cb, arg, trigger_tick, trigger_tick, 0u, flag, MINI_OS_TRUE) != MINI_OS_OK)
+    if (timer_init(timer, name, cb, arg, init_delay, period, slack_tick, flag, MINI_OS_TRUE) != MINI_OS_OK)
     {
         (void)mini_os_free(timer);
         return MINI_OS_NULL;
@@ -406,16 +410,18 @@ mini_os_timer_t* mini_os_timer_create(const char* name, mini_os_timer_callback c
     return timer;
 }
 
+mini_os_timer_t* mini_os_timer_create(const char* name, mini_os_timer_callback cb, void* arg, mini_os_tick_t trigger_tick, mini_os_uint8_t trigger_num, mini_os_uint8_t trigger_mode)
+{
+    if (cb == MINI_OS_NULL || trigger_tick <= 0 || timer_selectors_valid(trigger_num, trigger_mode) == MINI_OS_FALSE)
+        return MINI_OS_NULL;
+    return timer_create_common(name, cb, arg, trigger_tick, trigger_tick, 0u, (mini_os_uint8_t)(trigger_num | trigger_mode), MINI_OS_NULL);
+}
+
 mini_os_timer_t* mini_os_timer_create_static(const char* name, mini_os_timer_callback cb, void* arg, mini_os_tick_t trigger_tick, mini_os_uint8_t trigger_num, mini_os_uint8_t trigger_mode, mini_os_timer_t* timer)
 {
-    mini_os_uint8_t flag;
-
     if (timer == MINI_OS_NULL || cb == MINI_OS_NULL || trigger_tick <= 0 || timer_selectors_valid(trigger_num, trigger_mode) == MINI_OS_FALSE)
         return MINI_OS_NULL;
-    flag = (mini_os_uint8_t)(trigger_num | trigger_mode);
-    if (timer_init(timer, name, cb, arg, trigger_tick, trigger_tick, 0u, flag, MINI_OS_FALSE) != MINI_OS_OK)
-        return MINI_OS_NULL;
-    return timer;
+    return timer_create_common(name, cb, arg, trigger_tick, trigger_tick, 0u, (mini_os_uint8_t)(trigger_num | trigger_mode), timer);
 }
 
 #if MINI_OS_TICK_WHEEL_OPT
@@ -423,10 +429,9 @@ mini_os_timer_t* mini_os_timer_create_static(const char* name, mini_os_timer_cal
 static mini_os_timer_t* timer_create_policy(const char* name, mini_os_timer_callback cb, void* arg, mini_os_tick_t init_delay, mini_os_tick_t period, mini_os_uint16_t scatter_max, mini_os_uint16_t slack_tick, mini_os_uint8_t extra_flags,
                                             mini_os_uint8_t trigger_num, mini_os_uint8_t trigger_mode, mini_os_timer_t* static_buf)
 {
-    mini_os_timer_t* timer;
-    mini_os_tick_t   eff_init;
-    mini_os_uint8_t  flag;
-    mini_os_irq_t    irq;
+    mini_os_tick_t  eff_init;
+    mini_os_uint8_t flag;
+    mini_os_irq_t   irq;
 
     if (cb == MINI_OS_NULL || period <= 0 || init_delay < 0 || timer_selectors_valid(trigger_num, trigger_mode) == MINI_OS_FALSE)
         return MINI_OS_NULL;
@@ -441,22 +446,7 @@ static mini_os_timer_t* timer_create_policy(const char* name, mini_os_timer_call
     }
 
     flag = (mini_os_uint8_t)(trigger_num | trigger_mode | extra_flags);
-    if (static_buf != MINI_OS_NULL)
-    {
-        if (timer_init(static_buf, name, cb, arg, eff_init, period, slack_tick, flag, MINI_OS_FALSE) != MINI_OS_OK)
-            return MINI_OS_NULL;
-        return static_buf;
-    }
-
-    timer = (mini_os_timer_t*)mini_os_malloc(sizeof(mini_os_timer_t));
-    if (timer == MINI_OS_NULL)
-        return MINI_OS_NULL;
-    if (timer_init(timer, name, cb, arg, eff_init, period, slack_tick, flag, MINI_OS_TRUE) != MINI_OS_OK)
-    {
-        (void)mini_os_free(timer);
-        return MINI_OS_NULL;
-    }
-    return timer;
+    return timer_create_common(name, cb, arg, eff_init, period, slack_tick, flag, static_buf);
 }
 
 mini_os_timer_t* mini_os_timer_create_phased(const char* name, mini_os_timer_callback cb, void* arg, mini_os_tick_t init_delay, mini_os_tick_t period, mini_os_uint16_t scatter_max, mini_os_uint8_t trigger_num, mini_os_uint8_t trigger_mode)
@@ -648,11 +638,13 @@ mini_os_err_t mini_os_timer_stop(mini_os_timer_t* timer)
 static mini_os_err_t mini_os_timer_delete_common(mini_os_timer_t* timer, mini_os_bool_t is_static)
 {
     mini_os_irq_t irq;
+    mini_os_err_t err;
 
     if (timer == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (mini_os_obj_is_static(&timer->obj) != is_static)
-        return MINI_OS_ERR_NOTSUPP;
+    err = mini_os_obj_delete_preflight(&timer->obj, is_static, MINI_OS_FALSE);
+    if (err != MINI_OS_OK)
+        return err;
 
     irq = mini_os_timer_lock_enter();
     timer_unlink(timer);

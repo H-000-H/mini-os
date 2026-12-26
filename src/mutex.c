@@ -211,13 +211,13 @@ static mini_os_err_t mini_os_mutex_init(mini_os_mutex_t* mutex, const char* name
     return MINI_OS_OK;
 }
 
-mini_os_mutex_t* mini_os_mutex_create(const char* name)
+static mini_os_mutex_t* mini_os_mutex_alloc_init(const char* name, mini_os_bool_t is_recursive)
 {
     mini_os_mutex_t* mutex = (mini_os_mutex_t*)mini_os_malloc(sizeof(mini_os_mutex_t));
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_NULL;
-    if (mini_os_mutex_init(mutex, name, MINI_OS_FALSE, MINI_OS_TRUE) != MINI_OS_OK)
+    if (mini_os_mutex_init(mutex, name, is_recursive, MINI_OS_TRUE) != MINI_OS_OK)
     {
         (void)mini_os_free(mutex);
         return MINI_OS_NULL;
@@ -225,19 +225,9 @@ mini_os_mutex_t* mini_os_mutex_create(const char* name)
     return mutex;
 }
 
-mini_os_mutex_t* mini_os_mutex_recursive_create(const char* name)
-{
-    mini_os_mutex_t* mutex = (mini_os_mutex_t*)mini_os_malloc(sizeof(mini_os_mutex_t));
+mini_os_mutex_t* mini_os_mutex_create(const char* name) { return mini_os_mutex_alloc_init(name, MINI_OS_FALSE); }
 
-    if (mutex == MINI_OS_NULL)
-        return MINI_OS_NULL;
-    if (mini_os_mutex_init(mutex, name, MINI_OS_TRUE, MINI_OS_TRUE) != MINI_OS_OK)
-    {
-        (void)mini_os_free(mutex);
-        return MINI_OS_NULL;
-    }
-    return mutex;
-}
+mini_os_mutex_t* mini_os_mutex_recursive_create(const char* name) { return mini_os_mutex_alloc_init(name, MINI_OS_TRUE); }
 
 mini_os_mutex_t* mini_os_mutex_create_static(mini_os_mutex_t* mutex, const char* name)
 {
@@ -508,17 +498,8 @@ mini_os_err_t mini_os_mutex_enable_kill(mini_os_mutex_t* mutex)
 {
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-#if MINI_OS_PERMISSION
-    {
-        mini_os_err_t perm_err = mini_os_permission_check_admin(&mutex->obj);
-
-        if (perm_err != MINI_OS_OK)
-            return perm_err;
-    }
-#endif
     /* Waiters block inside mini_os_semaphore_take(), so report kill as MINI_OS_ERR_TIMEOUT. */
-    mini_os_obj_enable_kill_reports_timeout(&mutex->obj);
-    return MINI_OS_OK;
+    return mini_os_obj_enable_kill_checked(&mutex->obj, MINI_OS_TRUE, MINI_OS_TRUE);
 }
 
 mini_os_err_t mini_os_mutex_priority_recompute(mini_os_thread_t* thread)
@@ -572,22 +553,16 @@ static mini_os_err_t mini_os_mutex_delete_common(mini_os_mutex_t* mutex, mini_os
     mini_os_bool_t   kill_enabled;
     mini_os_bool_t   reject = MINI_OS_FALSE;
     mini_os_uint16_t detached_outer = 0u;
+    mini_os_err_t    err;
     mini_os_irq_t    obj_irq;
     mini_os_irq_t    sem_irq;
     mini_os_irq_t    irq;
 
     if (mutex == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (mini_os_obj_is_static(&mutex->obj) != is_static)
-        return MINI_OS_ERR_NOTSUPP;
-#if MINI_OS_PERMISSION
-    {
-        mini_os_err_t perm_err = mini_os_permission_check_admin(&mutex->obj);
-
-        if (perm_err != MINI_OS_OK)
-            return perm_err;
-    }
-#endif
+    err = mini_os_obj_delete_preflight(&mutex->obj, is_static, MINI_OS_TRUE);
+    if (err != MINI_OS_OK)
+        return err;
 
     irq = mini_os_mutex_lock_enter();
     obj_irq = mini_os_wait_lock_enter(&mutex->obj);

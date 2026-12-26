@@ -24,74 +24,31 @@
 
 static void mini_os_topic_release(mini_os_topic_t* topic) { mini_os_obj_release_ex(&topic->obj, topic, topic->data_base, sizeof(mini_os_topic_t)); }
 
-/* Lock topic->lock while tracking outer topic ref on TCB in case caller is deleted while blocked. */
 static mini_os_err_t mini_os_topic_lock_enter(mini_os_topic_t* topic, mini_os_tick_t timeout_tick, mini_os_bool_t* out_ref_held)
 {
-    mini_os_thread_t* current;
-    void*             aux;
-    mini_os_err_t     err;
-    mini_os_irq_t     irq;
+    void* aux = (mini_os_obj_is_heap_owned(&topic->obj) != MINI_OS_FALSE) ? topic->data_base : MINI_OS_NULL;
 
-    current = mini_os_thread_get_current();
-    if (current == MINI_OS_NULL)
-        return MINI_OS_OK; /* Pre-scheduler boot initialization runs single-threaded */
-
-    aux = (mini_os_obj_is_heap_owned(&topic->obj) != MINI_OS_FALSE) ? topic->data_base : MINI_OS_NULL;
-    irq = mini_os_wait_lock_enter(&topic->obj);
-    mini_os_sync_wait_ref_push_ex(current, &topic->obj, topic, aux, sizeof(mini_os_topic_t));
-    mini_os_wait_lock_exit(&topic->obj, irq);
-
-    err = mini_os_mutex_lock(&topic->lock, timeout_tick);
-
-    irq = mini_os_wait_lock_enter(&topic->obj);
-    *out_ref_held = mini_os_sync_wait_ref_pop(current);
-    mini_os_wait_lock_exit(&topic->obj, irq);
-    return err;
+    return mini_os_guarded_lock_enter(&topic->lock, &topic->obj, topic, aux, sizeof(mini_os_topic_t), timeout_tick, out_ref_held);
 }
 
-static void mini_os_topic_lock_leave(mini_os_topic_t* topic)
-{
-    if (mini_os_thread_get_current() != MINI_OS_NULL)
-        (void)mini_os_mutex_unlock(&topic->lock);
-}
+static void mini_os_topic_lock_leave(mini_os_topic_t* topic) { mini_os_guarded_lock_leave(&topic->lock); }
 
-/* Re-sign topic->data_base via global verify hook (caller holds topic->lock, IRQs enabled). */
 static mini_os_err_t mini_os_topic_sign_locked(mini_os_topic_t* topic)
 {
-    mini_os_bool_t active = MINI_OS_FALSE;
-    mini_os_err_t  err;
-
-    if (topic->verify_mode != (mini_os_uint8_t)MINI_OS_VERIFY_ENABLE)
-    {
-        topic->digest_valid = MINI_OS_FALSE;
-        return MINI_OS_OK;
-    }
-    err = mini_os_permission_compute_digest_internal(topic->data_base, topic->msg_size, topic->digest, &active);
-    if (err != MINI_OS_OK)
-        return err;
-    topic->digest_valid = active;
-    return MINI_OS_OK;
+    return mini_os_guarded_digest_sign(topic->data_base, topic->msg_size, topic->verify_mode, topic->digest, &topic->digest_valid);
 }
 
 /* Verify topic->data_base against saved digest (caller holds topic->lock, IRQs enabled). */
 static mini_os_err_t mini_os_topic_verify_locked(mini_os_topic_t* topic)
 {
-    mini_os_uint8_t tmp_digest[MINI_OS_PERMISSION_DIGEST_SIZE];
-    mini_os_bool_t  active = MINI_OS_FALSE;
-    mini_os_err_t   err;
+    mini_os_err_t err;
 
     if (topic->corrupted != MINI_OS_FALSE)
         return MINI_OS_ERR_CORRUPT;
-    if (topic->verify_mode != (mini_os_uint8_t)MINI_OS_VERIFY_ENABLE || topic->digest_valid == MINI_OS_FALSE)
-        return MINI_OS_OK;
-
-    err = mini_os_permission_compute_digest_internal(topic->data_base, topic->msg_size, tmp_digest, &active);
-    if (err != MINI_OS_OK || (active != MINI_OS_FALSE && mini_os_permission_digest_equal_internal(tmp_digest, topic->digest) == MINI_OS_FALSE))
-    {
+    err = mini_os_guarded_digest_verify(topic->data_base, topic->msg_size, topic->verify_mode, topic->digest_valid, topic->digest);
+    if (err == MINI_OS_ERR_CORRUPT)
         topic->corrupted = MINI_OS_TRUE;
-        return MINI_OS_ERR_CORRUPT;
-    }
-    return MINI_OS_OK;
+    return err;
 }
 
 static mini_os_uint32_t mini_os_topic_next_seq(mini_os_uint32_t seq)
@@ -162,40 +119,17 @@ mini_os_topic_t* mini_os_topic_create_static(const char* name, mini_os_size_t ms
     return topic_buffer;
 }
 
-/* Wake all parked subscribers on destroy. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_topic_kill_waiters(mini_os_topic_t* topic, mini_os_bool_t is_static)
-{
-    mini_os_list_t* node;
-    mini_os_list_t* next;
-    mini_os_bool_t  woken = MINI_OS_FALSE;
-    mini_os_bool_t  wake_code = (mini_os_obj_kill_error(&topic->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
-
-    for (node = topic->wait_list.next; node != &topic->wait_list; node = next)
-    {
-        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
-
-        next = node->next;
-        if (is_static != MINI_OS_FALSE)
-            mini_os_sync_wait_ref_detach(thread, &topic->obj);
-        mini_os_sync_wake_thread(thread, wake_code);
-        woken = MINI_OS_TRUE;
-    }
-    return woken;
-}
-
 static mini_os_err_t mini_os_topic_delete_common(mini_os_topic_t* topic, mini_os_bool_t is_static)
 {
     mini_os_bool_t killed = MINI_OS_FALSE;
-    mini_os_err_t  perm_err;
+    mini_os_err_t  err;
     mini_os_irq_t  irq;
 
     if (topic == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (mini_os_obj_is_static(&topic->obj) != is_static)
-        return MINI_OS_ERR_NOTSUPP;
-    perm_err = mini_os_permission_check_admin(&topic->obj);
-    if (perm_err != MINI_OS_OK)
-        return perm_err;
+    err = mini_os_obj_delete_preflight(&topic->obj, is_static, MINI_OS_TRUE);
+    if (err != MINI_OS_OK)
+        return err;
 
     irq = mini_os_wait_lock_enter(&topic->obj);
     if (mini_os_obj_user_count(&topic->obj) > 1u && mini_os_obj_is_kill_enabled(&topic->obj) == MINI_OS_FALSE)
@@ -206,7 +140,11 @@ static mini_os_err_t mini_os_topic_delete_common(mini_os_topic_t* topic, mini_os
     if (mini_os_obj_is_kill_enabled(&topic->obj) != MINI_OS_FALSE)
     {
         if (mini_os_obj_user_count(&topic->obj) > 1u)
-            killed = mini_os_topic_kill_waiters(topic, is_static);
+        {
+            mini_os_bool_t wake_code = (mini_os_obj_kill_error(&topic->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
+
+            killed = mini_os_sync_kill_wait_list(&topic->obj, &topic->wait_list, is_static, wake_code);
+        }
         mini_os_wait_lock_exit(&topic->obj, irq);
         (void)mini_os_mutex_delete_static(&topic->lock);
         irq = mini_os_wait_lock_enter(&topic->obj);
@@ -232,15 +170,9 @@ mini_os_err_t mini_os_topic_delete_static(mini_os_topic_t* topic) { return mini_
 
 mini_os_err_t mini_os_topic_enable_kill(mini_os_topic_t* topic)
 {
-    mini_os_err_t perm_err;
-
     if (topic == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    perm_err = mini_os_permission_check_admin(&topic->obj);
-    if (perm_err != MINI_OS_OK)
-        return perm_err;
-    mini_os_obj_enable_kill(&topic->obj);
-    return MINI_OS_OK;
+    return mini_os_obj_enable_kill_checked(&topic->obj, MINI_OS_TRUE, MINI_OS_FALSE);
 }
 
 mini_os_err_t mini_os_topic_publish(mini_os_topic_t* topic, const void* data)
@@ -383,13 +315,7 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
         return err;
 
     current = mini_os_thread_get_current();
-    if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
-    {
-        mini_os_tick_t now = 0;
-
-        (void)mini_os_get_tick(&now);
-        deadline = (mini_os_uint32_t)now + (mini_os_uint32_t)timeout_tick;
-    }
+    deadline = mini_os_deadline_start(timeout_tick);
 
     for (;;)
     {
@@ -398,23 +324,17 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
         mini_os_uint32_t seen_seq;
         mini_os_bool_t   seen_has_data;
         mini_os_bool_t   tracked = MINI_OS_FALSE;
-        mini_os_tick_t   lock_wait = timeout_tick;
+        mini_os_tick_t   lock_wait;
         mini_os_irq_t    irq;
 
         err = mini_os_permission_cursor_get_internal(&topic->obj, current, MINI_OS_PERM_READ, &acl_cursor, &tracked);
         if (err != MINI_OS_OK)
             break;
 
-        if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
+        if (mini_os_deadline_remain(timeout_tick, deadline, &lock_wait) == MINI_OS_FALSE)
         {
-            mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-            if (remain == 0u)
-            {
-                err = MINI_OS_ERR_TIMEOUT;
-                break;
-            }
-            lock_wait = (mini_os_tick_t)remain;
+            err = MINI_OS_ERR_TIMEOUT;
+            break;
         }
 
         err = mini_os_topic_lock_enter(topic, lock_wait, &ref_held);
@@ -487,19 +407,13 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
         }
         {
             void*          aux = (mini_os_obj_is_heap_owned(&topic->obj) != MINI_OS_FALSE) ? topic->data_base : MINI_OS_NULL;
-            mini_os_tick_t wait_ticks = timeout_tick;
+            mini_os_tick_t wait_ticks;
 
-            if (timeout_tick != MINI_OS_WAIT_FOREVER)
+            if (mini_os_deadline_remain(timeout_tick, deadline, &wait_ticks) == MINI_OS_FALSE)
             {
-                mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-                if (remain == 0u)
-                {
-                    mini_os_wait_lock_exit(&topic->obj, irq);
-                    err = MINI_OS_ERR_TIMEOUT;
-                    break;
-                }
-                wait_ticks = (mini_os_tick_t)remain;
+                mini_os_wait_lock_exit(&topic->obj, irq);
+                err = MINI_OS_ERR_TIMEOUT;
+                break;
             }
             err = mini_os_sync_wait_park_ex(&topic->wait_list, 0u, wait_ticks, irq, &topic->obj, topic, aux, sizeof(mini_os_topic_t), &ref_held);
             if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&topic->obj, MINI_OS_PERM_READ) != MINI_OS_OK)

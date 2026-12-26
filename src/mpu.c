@@ -258,11 +258,37 @@ void mini_os_mpu_switch_thread(struct mini_os_thread* thread)
     mini_os_barrier();
 }
 
+/* Commit modified MPU slot to local hardware (if current), sync cache, unlock, and shoot down remote core if active. */
+static void mini_os_mpu_commit_slot_unlock(struct mini_os_thread* thread, mini_os_uint32_t slot, mini_os_uint32_t rbar, mini_os_uint32_t rasr, mini_os_irq_t irq)
+{
+#if MINI_OS_SMP
+    mini_os_uint32_t remote = (mini_os_uint32_t)MINI_OS_CPU_NUM;
+#endif
+    mini_os_bool_t is_cur = (thread == mini_os_thread_get_current()) ? MINI_OS_TRUE : MINI_OS_FALSE;
+
+    if (thread->is_unprivileged != MINI_OS_FALSE)
+    {
+        if (is_cur != MINI_OS_FALSE && s_mpu_ready[mini_os_cpu_id()] != MINI_OS_FALSE)
+            mini_os_mpu_write_hw_slot(3u + slot, rbar, rasr);
+        mini_os_barrier();
+    }
+    mini_os_port_smp_cache_sync(thread->mpu_regions, sizeof(thread->mpu_regions), MINI_OS_TRUE);
+#if MINI_OS_SMP
+    if (is_cur == MINI_OS_FALSE && thread->is_unprivileged != MINI_OS_FALSE && MINI_OS_ATOMIC_LOAD(&thread->on_cpu, MINI_OS_ACQUIRE) != MINI_OS_FALSE)
+        remote = (mini_os_uint32_t)thread->core_id;
+#endif
+    mini_os_mpu_lock_exit(irq);
+#if MINI_OS_SMP
+    mini_os_mpu_sync_remote_core(remote);
+#endif
+}
+
 mini_os_err_t mini_os_mpu_thread_grant(struct mini_os_thread* thread, const void* base, mini_os_size_t size, mini_os_uint8_t perm)
 {
     mini_os_mpu_region_t reg;
     mini_os_err_t        err;
     mini_os_uint32_t     i;
+    mini_os_int32_t      match_idx = -1;
     mini_os_int32_t      free_idx = -1;
     mini_os_irq_t        irq;
 
@@ -277,64 +303,27 @@ mini_os_err_t mini_os_mpu_thread_grant(struct mini_os_thread* thread, const void
     {
         if (thread->mpu_regions[i].in_use != MINI_OS_FALSE && thread->mpu_regions[i].base == base && thread->mpu_regions[i].size == size)
         {
-            thread->mpu_regions[i].rbar = reg.rbar;
-            thread->mpu_regions[i].rasr = reg.rasr;
-            thread->mpu_regions[i].perm = reg.perm;
-            if (thread == mini_os_thread_get_current() && thread->is_unprivileged != MINI_OS_FALSE && s_mpu_ready[mini_os_cpu_id()] != MINI_OS_FALSE)
-            {
-                mini_os_mpu_write_hw_slot(3u + i, reg.rbar, reg.rasr);
-                mini_os_barrier();
-            }
-            else if (thread->is_unprivileged != MINI_OS_FALSE)
-            {
-                mini_os_barrier();
-            }
-            mini_os_port_smp_cache_sync(thread->mpu_regions, sizeof(thread->mpu_regions), MINI_OS_TRUE);
-#if MINI_OS_SMP
-            {
-                mini_os_uint32_t remote = (thread->is_unprivileged != MINI_OS_FALSE && MINI_OS_ATOMIC_LOAD(&thread->on_cpu, MINI_OS_ACQUIRE) != MINI_OS_FALSE) ? (mini_os_uint32_t)thread->core_id : (mini_os_uint32_t)MINI_OS_CPU_NUM;
-                mini_os_mpu_lock_exit(irq);
-                mini_os_mpu_sync_remote_core(remote);
-            }
-#else
-            mini_os_mpu_lock_exit(irq);
-#endif
-            return MINI_OS_OK;
+            match_idx = (mini_os_int32_t)i;
+            break;
         }
         if (thread->mpu_regions[i].in_use == MINI_OS_FALSE && free_idx < 0)
             free_idx = (mini_os_int32_t)i;
     }
-    if (free_idx < 0)
+    if (match_idx < 0)
+        match_idx = free_idx;
+    if (match_idx < 0)
     {
         mini_os_mpu_lock_exit(irq);
         return MINI_OS_ERR_NOSPC;
     }
-    i = (mini_os_uint32_t)free_idx;
+    i = (mini_os_uint32_t)match_idx;
     thread->mpu_regions[i].rbar = reg.rbar;
     thread->mpu_regions[i].rasr = reg.rasr;
     thread->mpu_regions[i].base = reg.base;
     thread->mpu_regions[i].size = reg.size;
     thread->mpu_regions[i].perm = reg.perm;
     thread->mpu_regions[i].in_use = MINI_OS_TRUE;
-    if (thread == mini_os_thread_get_current() && thread->is_unprivileged != MINI_OS_FALSE && s_mpu_ready[mini_os_cpu_id()] != MINI_OS_FALSE)
-    {
-        mini_os_mpu_write_hw_slot(3u + i, reg.rbar, reg.rasr);
-        mini_os_barrier();
-    }
-    else if (thread->is_unprivileged != MINI_OS_FALSE)
-    {
-        mini_os_barrier();
-    }
-    mini_os_port_smp_cache_sync(thread->mpu_regions, sizeof(thread->mpu_regions), MINI_OS_TRUE);
-#if MINI_OS_SMP
-    {
-        mini_os_uint32_t remote = (thread->is_unprivileged != MINI_OS_FALSE && MINI_OS_ATOMIC_LOAD(&thread->on_cpu, MINI_OS_ACQUIRE) != MINI_OS_FALSE) ? (mini_os_uint32_t)thread->core_id : (mini_os_uint32_t)MINI_OS_CPU_NUM;
-        mini_os_mpu_lock_exit(irq);
-        mini_os_mpu_sync_remote_core(remote);
-    }
-#else
-    mini_os_mpu_lock_exit(irq);
-#endif
+    mini_os_mpu_commit_slot_unlock(thread, i, reg.rbar, reg.rasr, irq);
     return MINI_OS_OK;
 }
 
@@ -342,9 +331,6 @@ void mini_os_mpu_thread_revoke(struct mini_os_thread* thread, const void* base, 
 {
     mini_os_uint32_t i;
     mini_os_irq_t    irq;
-#if MINI_OS_SMP
-    mini_os_uint32_t remote = (mini_os_uint32_t)MINI_OS_CPU_NUM;
-#endif
 
     if (thread == MINI_OS_NULL || base == MINI_OS_NULL)
         return;
@@ -355,27 +341,11 @@ void mini_os_mpu_thread_revoke(struct mini_os_thread* thread, const void* base, 
         if (thread->mpu_regions[i].in_use != MINI_OS_FALSE && thread->mpu_regions[i].base == base && (size == 0u || thread->mpu_regions[i].size == size))
         {
             MINI_OS_MEMSET(&thread->mpu_regions[i], 0, sizeof(thread->mpu_regions[i]));
-            if (thread == mini_os_thread_get_current() && thread->is_unprivileged != MINI_OS_FALSE && s_mpu_ready[mini_os_cpu_id()] != MINI_OS_FALSE)
-            {
-                mini_os_mpu_write_hw_slot(3u + i, 0u, 0u);
-                mini_os_barrier();
-            }
-            else if (thread->is_unprivileged != MINI_OS_FALSE)
-            {
-                mini_os_barrier();
-            }
-            mini_os_port_smp_cache_sync(thread->mpu_regions, sizeof(thread->mpu_regions), MINI_OS_TRUE);
-#if MINI_OS_SMP
-            if (thread != mini_os_thread_get_current() && thread->is_unprivileged != MINI_OS_FALSE && MINI_OS_ATOMIC_LOAD(&thread->on_cpu, MINI_OS_ACQUIRE) != MINI_OS_FALSE)
-                remote = (mini_os_uint32_t)thread->core_id;
-#endif
-            break;
+            mini_os_mpu_commit_slot_unlock(thread, i, 0u, 0u, irq);
+            return;
         }
     }
     mini_os_mpu_lock_exit(irq);
-#if MINI_OS_SMP
-    mini_os_mpu_sync_remote_core(remote);
-#endif
 }
 
 void mini_os_mpu_window_open_current(const void* base, mini_os_size_t size, mini_os_uint8_t perm)

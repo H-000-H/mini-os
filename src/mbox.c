@@ -26,65 +26,27 @@ static void mini_os_mbox_obj_release(mini_os_mbox_t* mbox) { mini_os_obj_release
 
 static mini_os_err_t mini_os_mbox_lock_enter(mini_os_mbox_t* mbox, mini_os_tick_t timeout_tick, mini_os_bool_t* out_ref_held)
 {
-    mini_os_thread_t* current = mini_os_thread_get_current();
-    void*             aux;
-    mini_os_err_t     err;
-    mini_os_irq_t     irq;
+    void* aux = (mini_os_obj_is_heap_owned(&mbox->obj) != MINI_OS_FALSE) ? mbox->buf_base : MINI_OS_NULL;
 
-    if (current == MINI_OS_NULL)
-        return MINI_OS_OK;
-
-    aux = (mini_os_obj_is_heap_owned(&mbox->obj) != MINI_OS_FALSE) ? mbox->buf_base : MINI_OS_NULL;
-    irq = mini_os_wait_lock_enter(&mbox->obj);
-    mini_os_sync_wait_ref_push_ex(current, &mbox->obj, mbox, aux, sizeof(mini_os_mbox_t));
-    mini_os_wait_lock_exit(&mbox->obj, irq);
-
-    err = mini_os_mutex_lock(&mbox->lock, timeout_tick);
-
-    irq = mini_os_wait_lock_enter(&mbox->obj);
-    *out_ref_held = mini_os_sync_wait_ref_pop(current);
-    mini_os_wait_lock_exit(&mbox->obj, irq);
-    return err;
+    return mini_os_guarded_lock_enter(&mbox->lock, &mbox->obj, mbox, aux, sizeof(mini_os_mbox_t), timeout_tick, out_ref_held);
 }
 
-static void mini_os_mbox_lock_leave(mini_os_mbox_t* mbox)
-{
-    if (mini_os_thread_get_current() != MINI_OS_NULL)
-        (void)mini_os_mutex_unlock(&mbox->lock);
-}
+static void mini_os_mbox_lock_leave(mini_os_mbox_t* mbox) { mini_os_guarded_lock_leave(&mbox->lock); }
 
-/* Sign entire guarded buffer (caller holds mbox->lock, IRQs enabled). */
 static mini_os_err_t mini_os_mbox_sign_locked(mini_os_mbox_t* mbox)
 {
-    mini_os_bool_t active = MINI_OS_FALSE;
-    mini_os_err_t  err;
-
-    if (mbox->verify_mode != (mini_os_uint8_t)MINI_OS_VERIFY_ENABLE)
-    {
-        mbox->digest_valid = MINI_OS_FALSE;
-        return MINI_OS_OK;
-    }
-    err = mini_os_permission_compute_digest_internal(mbox->buf_base, mbox->buf_size, mbox->digest, &active);
-    if (err != MINI_OS_OK)
-        return err;
-    mbox->digest_valid = active;
-    return MINI_OS_OK;
+    return mini_os_guarded_digest_sign(mbox->buf_base, mbox->buf_size, mbox->verify_mode, mbox->digest, &mbox->digest_valid);
 }
 
 /* Verify buffer against saved digest; latches STATE_CORRUPT on mismatch (caller holds mbox->lock). */
 static mini_os_err_t mini_os_mbox_verify_locked(mini_os_mbox_t* mbox)
 {
-    mini_os_uint8_t tmp_digest[MINI_OS_PERMISSION_DIGEST_SIZE];
-    mini_os_bool_t  active = MINI_OS_FALSE;
-    mini_os_err_t   err;
+    mini_os_err_t err;
 
     if (mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CORRUPT)
         return MINI_OS_ERR_CORRUPT;
-    if (mbox->verify_mode != (mini_os_uint8_t)MINI_OS_VERIFY_ENABLE || mbox->digest_valid == MINI_OS_FALSE)
-        return MINI_OS_OK;
-
-    err = mini_os_permission_compute_digest_internal(mbox->buf_base, mbox->buf_size, tmp_digest, &active);
-    if (err != MINI_OS_OK || (active != MINI_OS_FALSE && mini_os_permission_digest_equal_internal(tmp_digest, mbox->digest) == MINI_OS_FALSE))
+    err = mini_os_guarded_digest_verify(mbox->buf_base, mbox->buf_size, mbox->verify_mode, mbox->digest_valid, mbox->digest);
+    if (err == MINI_OS_ERR_CORRUPT)
     {
         mini_os_irq_t irq = mini_os_wait_lock_enter(&mbox->obj);
 
@@ -94,9 +56,22 @@ static mini_os_err_t mini_os_mbox_verify_locked(mini_os_mbox_t* mbox)
         mbox->target_thread = MINI_OS_NULL;
         mbox->target_uid = 0u;
         mini_os_wait_lock_exit(&mbox->obj, irq);
-        return MINI_OS_ERR_CORRUPT;
     }
-    return MINI_OS_OK;
+    return err;
+}
+
+static void mini_os_mbox_wake_corrupt_waiters(mini_os_mbox_t* mbox)
+{
+    mini_os_irq_t  irq = mini_os_wait_lock_enter(&mbox->obj);
+    mini_os_bool_t woken = MINI_OS_FALSE;
+
+    if (mini_os_sync_wake_all(&mbox->send_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
+        woken = MINI_OS_TRUE;
+    if (mini_os_sync_wake_all(&mbox->recv_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
+        woken = MINI_OS_TRUE;
+    mini_os_wait_lock_exit(&mbox->obj, irq);
+    if (woken != MINI_OS_FALSE)
+        (void)mini_os_schedule_preempt();
 }
 
 /* If the active holder exited, was deleted, or fault-terminated without releasing,
@@ -136,25 +111,13 @@ static void mini_os_mbox_reclaim_dead_holder_locked(mini_os_mbox_t* mbox)
     }
 }
 
-/* Wake oldest waiter on wait_list. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_mbox_wake_one(mini_os_list_t* wait_list)
-{
-    mini_os_thread_t* thread;
-
-    if (mini_os_list_is_empty(wait_list))
-        return MINI_OS_FALSE;
-    thread = mini_os_container_of(wait_list->next, mini_os_thread_t, wait_node);
-    mini_os_sync_wake_thread(thread, MINI_OS_SYNC_WAKE_OK);
-    return MINI_OS_TRUE;
-}
-
-/* Wake directed target receiver if parked, or wake all if broadcast/corrupt. Caller holds IRQ lock. */
+/* Wake directed target receiver if parked, or wake oldest waiter if broadcast. Caller holds IRQ lock. */
 static mini_os_bool_t mini_os_mbox_wake_receivers(mini_os_mbox_t* mbox, mini_os_thread_t* target, mini_os_uint32_t target_uid)
 {
     mini_os_list_t* node;
 
     if (target == MINI_OS_NULL)
-        return mini_os_mbox_wake_one(&mbox->recv_wait_list);
+        return mini_os_sync_wake_one(&mbox->recv_wait_list);
 
     for (node = mbox->recv_wait_list.next; node != &mbox->recv_wait_list; node = node->next)
     {
@@ -256,39 +219,18 @@ mini_os_mbox_t* mini_os_mbox_create_static(const char* name, mini_os_size_t buf_
     return mbox_buffer;
 }
 
-static mini_os_bool_t mini_os_mbox_kill_list(mini_os_mbox_t* mbox, mini_os_bool_t is_static, mini_os_bool_t wake_code, mini_os_list_t* wait_list)
-{
-    mini_os_list_t* node;
-    mini_os_list_t* next;
-    mini_os_bool_t  woken = MINI_OS_FALSE;
-
-    for (node = wait_list->next; node != wait_list; node = next)
-    {
-        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
-
-        next = node->next;
-        if (is_static != MINI_OS_FALSE)
-            mini_os_sync_wait_ref_detach(thread, &mbox->obj);
-        mini_os_sync_wake_thread(thread, wake_code);
-        woken = MINI_OS_TRUE;
-    }
-    return woken;
-}
-
 static mini_os_err_t mini_os_mbox_delete_common(mini_os_mbox_t* mbox, mini_os_bool_t is_static)
 {
     mini_os_bool_t killed = MINI_OS_FALSE;
     mini_os_bool_t active_holder;
-    mini_os_err_t  perm_err;
+    mini_os_err_t  err;
     mini_os_irq_t  irq;
 
     if (mbox == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (mini_os_obj_is_static(&mbox->obj) != is_static)
-        return MINI_OS_ERR_NOTSUPP;
-    perm_err = mini_os_permission_check_admin(&mbox->obj);
-    if (perm_err != MINI_OS_OK)
-        return perm_err;
+    err = mini_os_obj_delete_preflight(&mbox->obj, is_static, MINI_OS_TRUE);
+    if (err != MINI_OS_OK)
+        return err;
 
     irq = mini_os_wait_lock_enter(&mbox->obj);
     if ((mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_FILLING || mbox->state == (mini_os_uint8_t)MINI_OS_MBOX_STATE_CLAIMED) &&
@@ -312,9 +254,9 @@ static mini_os_err_t mini_os_mbox_delete_common(mini_os_mbox_t* mbox, mini_os_bo
         {
             mini_os_bool_t wake_code = (mini_os_obj_kill_error(&mbox->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
 
-            if (mini_os_mbox_kill_list(mbox, is_static, wake_code, &mbox->send_wait_list) != MINI_OS_FALSE)
+            if (mini_os_sync_kill_wait_list(&mbox->obj, &mbox->send_wait_list, is_static, wake_code) != MINI_OS_FALSE)
                 killed = MINI_OS_TRUE;
-            if (mini_os_mbox_kill_list(mbox, is_static, wake_code, &mbox->recv_wait_list) != MINI_OS_FALSE)
+            if (mini_os_sync_kill_wait_list(&mbox->obj, &mbox->recv_wait_list, is_static, wake_code) != MINI_OS_FALSE)
                 killed = MINI_OS_TRUE;
         }
         mini_os_wait_lock_exit(&mbox->obj, irq);
@@ -342,15 +284,9 @@ mini_os_err_t mini_os_mbox_delete_static(mini_os_mbox_t* mbox) { return mini_os_
 
 mini_os_err_t mini_os_mbox_enable_kill(mini_os_mbox_t* mbox)
 {
-    mini_os_err_t perm_err;
-
     if (mbox == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    perm_err = mini_os_permission_check_admin(&mbox->obj);
-    if (perm_err != MINI_OS_OK)
-        return perm_err;
-    mini_os_obj_enable_kill(&mbox->obj);
-    return MINI_OS_OK;
+    return mini_os_obj_enable_kill_checked(&mbox->obj, MINI_OS_TRUE, MINI_OS_FALSE);
 }
 
 mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mini_os_tick_t timeout_tick)
@@ -382,34 +318,21 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
         return err;
 
     mini_os_permission_bind_region_internal(&mbox->obj, mbox->buf_base, mbox->buf_size);
-
-    if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
-    {
-        mini_os_tick_t now = 0;
-
-        (void)mini_os_get_tick(&now);
-        deadline = (mini_os_uint32_t)now + (mini_os_uint32_t)timeout_tick;
-    }
+    deadline = mini_os_deadline_start(timeout_tick);
 
     for (;;)
     {
-        mini_os_tick_t lock_wait = timeout_tick;
+        mini_os_tick_t lock_wait;
         mini_os_irq_t  irq;
 
         err = mini_os_permission_check_current(&mbox->obj, MINI_OS_PERM_WRITE);
         if (err != MINI_OS_OK)
             break;
 
-        if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
+        if (mini_os_deadline_remain(timeout_tick, deadline, &lock_wait) == MINI_OS_FALSE)
         {
-            mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-            if (remain == 0u)
-            {
-                err = MINI_OS_ERR_TIMEOUT;
-                break;
-            }
-            lock_wait = (mini_os_tick_t)remain;
+            err = MINI_OS_ERR_TIMEOUT;
+            break;
         }
 
         err = mini_os_mbox_lock_enter(mbox, lock_wait, &ref_held);
@@ -435,16 +358,7 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
             if (err != MINI_OS_OK)
             {
                 mini_os_mbox_lock_leave(mbox);
-                irq = mini_os_wait_lock_enter(&mbox->obj);
-                if (mini_os_sync_wake_all(&mbox->send_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE || mini_os_sync_wake_all(&mbox->recv_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
-                {
-                    mini_os_wait_lock_exit(&mbox->obj, irq);
-                    (void)mini_os_schedule_preempt();
-                }
-                else
-                {
-                    mini_os_wait_lock_exit(&mbox->obj, irq);
-                }
+                mini_os_mbox_wake_corrupt_waiters(mbox);
                 break;
             }
 
@@ -484,19 +398,13 @@ mini_os_err_t mini_os_mbox_acquire_send(mini_os_mbox_t* mbox, void** out_buf, mi
         }
         {
             void*          aux = (mini_os_obj_is_heap_owned(&mbox->obj) != MINI_OS_FALSE) ? mbox->buf_base : MINI_OS_NULL;
-            mini_os_tick_t wait_ticks = timeout_tick;
+            mini_os_tick_t wait_ticks;
 
-            if (timeout_tick != MINI_OS_WAIT_FOREVER)
+            if (mini_os_deadline_remain(timeout_tick, deadline, &wait_ticks) == MINI_OS_FALSE)
             {
-                mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-                if (remain == 0u)
-                {
-                    mini_os_wait_lock_exit(&mbox->obj, irq);
-                    err = MINI_OS_ERR_TIMEOUT;
-                    break;
-                }
-                wait_ticks = (mini_os_tick_t)remain;
+                mini_os_wait_lock_exit(&mbox->obj, irq);
+                err = MINI_OS_ERR_TIMEOUT;
+                break;
             }
             err = mini_os_sync_wait_park_ex(&mbox->send_wait_list, 0u, wait_ticks, irq, &mbox->obj, mbox, aux, sizeof(mini_os_mbox_t), &ref_held);
             if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&mbox->obj, MINI_OS_PERM_WRITE) != MINI_OS_OK)
@@ -583,7 +491,7 @@ mini_os_err_t mini_os_mbox_post(mini_os_mbox_t* mbox, mini_os_size_t payload_len
         mbox->holder_uid = 0u;
         mbox->payload_len = 0u;
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
-        woken = mini_os_mbox_wake_one(&mbox->send_wait_list);
+        woken = mini_os_sync_wake_one(&mbox->send_wait_list);
         mini_os_wait_lock_exit(&mbox->obj, irq);
         mini_os_mbox_lock_leave(mbox);
         if (ref_held != MINI_OS_FALSE)
@@ -649,17 +557,11 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
     if (err != MINI_OS_OK)
         return err;
 
-    if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
-    {
-        mini_os_tick_t now = 0;
-
-        (void)mini_os_get_tick(&now);
-        deadline = (mini_os_uint32_t)now + (mini_os_uint32_t)timeout_tick;
-    }
+    deadline = mini_os_deadline_start(timeout_tick);
 
     for (;;)
     {
-        mini_os_tick_t lock_wait = timeout_tick;
+        mini_os_tick_t lock_wait;
         mini_os_bool_t match_target;
         mini_os_irq_t  irq;
 
@@ -667,16 +569,10 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
         if (err != MINI_OS_OK)
             break;
 
-        if (timeout_tick > 0 && timeout_tick != MINI_OS_WAIT_FOREVER)
+        if (mini_os_deadline_remain(timeout_tick, deadline, &lock_wait) == MINI_OS_FALSE)
         {
-            mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-            if (remain == 0u)
-            {
-                err = MINI_OS_ERR_TIMEOUT;
-                break;
-            }
-            lock_wait = (mini_os_tick_t)remain;
+            err = MINI_OS_ERR_TIMEOUT;
+            break;
         }
 
         err = mini_os_mbox_lock_enter(mbox, lock_wait, &ref_held);
@@ -703,16 +599,7 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
             if (err != MINI_OS_OK)
             {
                 mini_os_mbox_lock_leave(mbox);
-                irq = mini_os_wait_lock_enter(&mbox->obj);
-                if (mini_os_sync_wake_all(&mbox->send_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE || mini_os_sync_wake_all(&mbox->recv_wait_list, MINI_OS_SYNC_WAKE_OK) != MINI_OS_FALSE)
-                {
-                    mini_os_wait_lock_exit(&mbox->obj, irq);
-                    (void)mini_os_schedule_preempt();
-                }
-                else
-                {
-                    mini_os_wait_lock_exit(&mbox->obj, irq);
-                }
+                mini_os_mbox_wake_corrupt_waiters(mbox);
                 break;
             }
 
@@ -756,19 +643,13 @@ mini_os_err_t mini_os_mbox_claim(mini_os_mbox_t* mbox, const void** out_buf, min
         }
         {
             void*          aux = (mini_os_obj_is_heap_owned(&mbox->obj) != MINI_OS_FALSE) ? mbox->buf_base : MINI_OS_NULL;
-            mini_os_tick_t wait_ticks = timeout_tick;
+            mini_os_tick_t wait_ticks;
 
-            if (timeout_tick != MINI_OS_WAIT_FOREVER)
+            if (mini_os_deadline_remain(timeout_tick, deadline, &wait_ticks) == MINI_OS_FALSE)
             {
-                mini_os_uint32_t remain = mini_os_tick_until(deadline);
-
-                if (remain == 0u)
-                {
-                    mini_os_wait_lock_exit(&mbox->obj, irq);
-                    err = MINI_OS_ERR_TIMEOUT;
-                    break;
-                }
-                wait_ticks = (mini_os_tick_t)remain;
+                mini_os_wait_lock_exit(&mbox->obj, irq);
+                err = MINI_OS_ERR_TIMEOUT;
+                break;
             }
             err = mini_os_sync_wait_park_ex(&mbox->recv_wait_list, 0u, wait_ticks, irq, &mbox->obj, mbox, aux, sizeof(mini_os_mbox_t), &ref_held);
             if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&mbox->obj, MINI_OS_PERM_READ) != MINI_OS_OK)
@@ -849,7 +730,7 @@ mini_os_err_t mini_os_mbox_release(mini_os_mbox_t* mbox)
     if (err == MINI_OS_OK)
     {
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
-        woken = mini_os_mbox_wake_one(&mbox->send_wait_list);
+        woken = mini_os_sync_wake_one(&mbox->send_wait_list);
     }
     else
     {
@@ -915,7 +796,7 @@ mini_os_err_t mini_os_mbox_recover(mini_os_mbox_t* mbox)
         mbox->target_uid = 0u;
         mbox->payload_len = 0u;
         mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
-        woken = mini_os_mbox_wake_one(&mbox->send_wait_list);
+        woken = mini_os_sync_wake_one(&mbox->send_wait_list);
         mini_os_wait_lock_exit(&mbox->obj, irq);
     }
     mini_os_mbox_lock_leave(mbox);

@@ -493,15 +493,20 @@ mini_os_err_t mini_os_schedule_start_secondary(void)
 #endif
 }
 
-/* Select next runnable thread on current core and publish in mini_os_current_thread (called from PendSV). */
-mini_os_err_t mini_os_schedule_switch(void)
+/* Select next runnable thread on @p core and publish in mini_os_current_threads[core] (called from PendSV). */
+mini_os_err_t mini_os_schedule_switch_core(mini_os_uint32_t core)
 {
-    mini_os_uint32_t     core = mini_os_cpu_id();
-    mini_os_irq_t        irq_level = mini_os_sched_lock_enter_core(core);
-    mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
-    mini_os_thread_t*    cur = mini_os_current_threads[core];
+    mini_os_irq_t        irq_level;
+    mini_os_cpu_sched_t* cpu;
+    mini_os_thread_t*    cur;
     mini_os_list_t*      next_node;
     mini_os_thread_t*    next_thread;
+
+    if (core >= (mini_os_uint32_t)MINI_OS_CPU_NUM)
+        core = 0u;
+    irq_level = mini_os_sched_lock_enter_core(core);
+    cpu = &g_cpu_sched[core];
+    cur = mini_os_current_threads[core];
 
     if (cur != MINI_OS_NULL)
     {
@@ -621,13 +626,15 @@ mini_os_err_t mini_os_schedule_switch(void)
 #endif
     next_thread->state = MINI_OS_THREAD_STATE_RUNNING;
     MINI_OS_ATOMIC_STORE(&next_thread->on_cpu, MINI_OS_TRUE, MINI_OS_RELEASE);
-    mini_os_current_thread = next_thread;
+    mini_os_current_threads[core] = next_thread;
 #if MINI_OS_MPU
     mini_os_mpu_switch_thread(next_thread);
 #endif
     mini_os_sched_lock_exit_core(core, irq_level);
     return MINI_OS_OK;
 }
+
+mini_os_err_t mini_os_schedule_switch(void) { return mini_os_schedule_switch_core(mini_os_cpu_id()); }
 
 mini_os_err_t mini_os_schedule_yield(void)
 {
@@ -1991,6 +1998,17 @@ mini_os_bool_t mini_os_schedule_idle_pull(void)
     return MINI_OS_FALSE;
 }
 
+mini_os_bool_t mini_os_sync_wake_one(mini_os_list_t* wait_list)
+{
+    mini_os_thread_t* thread;
+
+    if (wait_list == MINI_OS_NULL || mini_os_list_is_empty(wait_list))
+        return MINI_OS_FALSE;
+    thread = mini_os_container_of(wait_list->next, mini_os_thread_t, wait_node);
+    mini_os_sync_wake_thread(thread, MINI_OS_SYNC_WAKE_OK);
+    return MINI_OS_TRUE;
+}
+
 mini_os_bool_t mini_os_sync_wake_all(mini_os_list_t* wait_list, mini_os_bool_t succeeded)
 {
     mini_os_list_t* node;
@@ -2003,6 +2021,28 @@ mini_os_bool_t mini_os_sync_wake_all(mini_os_list_t* wait_list, mini_os_bool_t s
 
         next = node->next;
         mini_os_sync_wake_thread(thread, succeeded);
+        woken = MINI_OS_TRUE;
+    }
+    return woken;
+}
+
+mini_os_bool_t mini_os_sync_kill_wait_list(mini_os_obj_t* obj, mini_os_list_t* wait_list, mini_os_bool_t detach_static, mini_os_bool_t wake_code)
+{
+    mini_os_list_t* node;
+    mini_os_list_t* next;
+    mini_os_bool_t  woken = MINI_OS_FALSE;
+
+    for (node = wait_list->next; node != wait_list; node = next)
+    {
+        mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
+
+        next = node->next;
+#if MINI_OS_EVENT
+        thread->wait_mask = 0u;
+#endif
+        if (detach_static != MINI_OS_FALSE)
+            mini_os_sync_wait_ref_detach(thread, obj);
+        mini_os_sync_wake_thread(thread, wake_code);
         woken = MINI_OS_TRUE;
     }
     return woken;

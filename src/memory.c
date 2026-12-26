@@ -659,25 +659,6 @@ static void* mini_os_slab_static_alloc(mini_os_size_t size)
     return ptr;
 }
 
-void* mini_os_memory_alloc_aligned(mini_os_memory_t* pool, mini_os_size_t align, mini_os_size_t size)
-{
-    void*                             ptr = MINI_OS_NULL;
-    mini_os_buffer_freelist_config_t* blk;
-    mini_os_irq_t                     lock_state;
-
-    if (pool == MINI_OS_NULL || size == 0u || align == 0u || (align & (align - 1u)) != 0u)
-        return MINI_OS_NULL;
-    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
-    blk = mini_os_memory_freelist_alloc_aligned(pool, align, size);
-    if (blk != MINI_OS_NULL)
-    {
-        ptr = (mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE;
-        mini_os_memory_count_alloc(pool);
-    }
-    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
-    return ptr;
-}
-
 static mini_os_int32_t mini_os_slab_static_free(void* ptr)
 {
     mini_os_irq_t   irq = mini_os_lock_enter(&s_mini_os_slab_static_lock);
