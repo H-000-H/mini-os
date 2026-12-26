@@ -1,6 +1,6 @@
 # mini-os Kernel (lib/mini-os)
 
-> Minimal, freestanding Cortex-M RTOS kernel for `mini_tree` with no `libc` dependency and the smallest footprint among the four OS backends. This document covers its scheduler, time wheels, threads and synchronization primitives, memory allocator, port layer, Kconfig options, and `mini_tree` integration.
+> Minimal, freestanding, architecture-independent RTOS kernel for `mini_tree` with no `libc` dependency and the smallest footprint among the four OS backends. Currently ships the ARM Cortex-M port (`M0/M0+/M3/M4/M7`), with `arch/risc-v/` and additional architectures pluggable via `arch/` without changing the kernel core. This document covers its scheduler, time wheels, threads and synchronization primitives, memory allocator, port layer, Kconfig options, and `mini_tree` integration.
 
 | Item | Details |
 | :--- | :--- |
@@ -32,7 +32,7 @@
 
 - **Minimal footprint**: lowest `text` and `bss` among all four OS backends (see [memory_footprint.md](../../../docs/en/memory_footprint.md) §4).
 - **Freestanding**: zero `libc` dependency (uses only compiler-provided `<stddef.h>`), with an in-tree heap and slab allocator.
-- **ARM Cortex-M target**: supports M0/M0+/M3/M4/M7 (`arch/risc-v/` is an unimplemented stub; Xtensa/ESP32 is unsupported).
+- **Portable architecture layer**: kernel core (`src/`, `inc/`) is architecture-independent; currently includes the **ARM Cortex-M (`M0/M0+/M3/M4/M7`)** port under `arch/arm/cortex-m/`, with `arch/risc-v/` reserved for RISC-V and any additional target wired purely via `arch/`.
 - **GCC / Clang toolchains**: relies on GNU extensions such as `__attribute__((constructor))`; Keil ARMCC is not supported.
 
 | Subsystem | Capabilities |
@@ -43,7 +43,7 @@
 | Communication | Fixed-size message queues (`queue`), one-to-many pub-sub state topics (`topic`), zero-copy ownership-transfer mailboxes (`mbox`), coalesced bitmap + MPSC payload IPI mailboxes (`ipi`), and lock-free per-core bottom-half workqueues (`workqueue`) |
 | Protection | Optional per-object whitelist (`MINI_OS_PERMISSION`) with `thread_uid` anti-spoofing and global payload verify hook, plus ARMv7-M hardware MPU sandbox (`MINI_OS_MPU`) with `.mini_os_syscalls` `SVC` gate and `MemManage` single-thread fault isolation |
 | Timer | Optional `HARD` (tick/ISR context) and `SOFT` (dedicated service thread) timers on a separate timer wheel (`phased`/`defer`/`coalesce`) |
-| Memory | Address-sorted first-fit heap (splitting, adjacent coalescing, power-of-2 aligned `mini_os_malloc_aligned`, dual-magic double-free detection) plus optional slab allocator over linker-defined heap bounds |
+| Memory | O(1) 23-bin segregated free lists (`bin_bitmap` + boundary-tag adjacent coalescing, power-of-2 aligned `mini_os_malloc_aligned`, dual-magic double-free detection) plus optional `OPEN_SLAB` / `MINI_OS_SLAB_STATIC` allocators over linker-defined heap bounds |
 | Port layer | ARM Cortex-M0/M0+/M3/M4/M7 pure `.S` port (`port.S`, zero inline asm in C): `PRIMASK`/`BASEPRI`, lazy/SMP FPU, D-Cache/I-Cache ops, SMP secondary core init, and MSP sentinel |
 | Portability | Freestanding builtins for GCC/Clang with an ISO C11 `_Generic` IRQ-masked atomic fallback |
 
@@ -210,7 +210,7 @@ Implementation: `lib/mini-os/src/timer.c`. Timers run on an **independent timer 
 
 Implementation: `lib/mini-os/src/memory.c` and `inc/mem_heap.h`.
 
-- **Heap allocator**: address-sorted first-fit search with block splitting (when remainder ≥ header + 16 B), O(1) neighbor coalescing on `free`, incremental O(1) `free_size` tracking, power-of-2 aligned allocation (`mini_os_memory_alloc_aligned()` / `mini_os_malloc_aligned()`, freed cleanly via `mini_os_free()`), and dual-magic corruption/double-free detection (`0xA5A5A5A5` allocated, `0x5A5A5A5A` free).
+- **Heap allocator**: O(1) 23-bin segregated free lists (`bin_bitmap` + `free_bins[23]`) with block splitting (when remainder ≥ 16 B header + 16 B min payload), 4-byte footer boundary-tag O(1) neighbor coalescing on `free`, incremental O(1) `free_size` tracking, power-of-2 aligned allocation (`mini_os_memory_alloc_aligned()` / `mini_os_malloc_aligned()`, freed cleanly via `mini_os_free()`), and dual-magic corruption/double-free detection (`0xA5A5A5A5` allocated, `0x5A5A5A5A` free).
 - **Linker-defined region**: `lib/mini-os/mini-os-heap.ld` defines `__mini_os_heap_start` and `__mini_os_heap_end` between `.bss` and the MSP stack, so **the heap does not inflate `.bss`** (unlike FreeRTOS `ucHeap` or RT-Thread `rtt_heap`).
 - **Optional slab allocator**: size classes 16/32/64/128/256 B (plus 512 B with `MINI_OS_SLAB_LONG`) in 2 KiB pages, backed either by `1 / MINI_OS_SLAB_PROPORTION` of the heap (default `1/4`) or a dedicated static buffer (`MINI_OS_SLAB_STATIC`); larger allocations fall back to the free list.
 - **Standalone bare-metal reuse & SMP/ISR safety**: `memory.c` has no scheduler dependency and can back bare-metal `mini_malloc`/`mini_calloc`/`mini_free` via `CONFIG_OS_BARE_MINI_OS_MEM`, initializing lazily on first allocation (`mini_os_heap_ensure_init()`). Pool and heap lists use `mini_os_lock_enter/exit` (collapsing to `mini_os_irq_save/restore` on single-core, and SMP IRQ-masked spinlocks under `MINI_OS_SMP = 1`), safe from ISRs once initialized in startup/thread context.
@@ -315,7 +315,7 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 
 Enable `CONFIG_OS_MINI_OS=y` via `menuconfig` (or `.config` + reconfigure):
 
-- `depends on !PLATFORM_RISCV && !PLATFORM_ESP32` (Cortex-M only).
+- `depends on !PLATFORM_RISCV && !PLATFORM_ESP32` (Cortex-M port active today; `arch/risc-v/` port pending).
 - `MINI_OS_EVENT`, `MINI_OS_TIMER`, `MINI_OS_PERMISSION`, and `MINI_OS_MPU` default to `n` and are not auto-selected; enable them explicitly when needed. `BH_WORK_QUEUE` automatically selects `MINI_OS_WORKQUEUE` when `OS_MINI_OS` is active.
 - TinyUSB integrates cleanly via `board/include/tusb_os_custom.h` (see [usb_tusb_port.md](../../../docs/en/usb_tusb_port.md)).
 
@@ -349,14 +349,70 @@ When `OS_BACKEND=MINI_OS`, `lib/CMakeLists.txt` adds `lib/mini-os`, which declar
 
 ## 9. Measured Memory Footprint
 
-Benchmark setup and four-backend comparison: [memory_footprint.md](../../../docs/en/memory_footprint.md) §4 (`arm-none-eabi-gcc` 13.3.1, minimal firmware with `--gc-sections`, `text / data / bss` in bytes):
+Measured standalone kernel footprint with `arm-none-eabi-gcc 16.2.0` (`-std=c11 -Os -ffunction-sections -fdata-sections -fno-common`, linked with `-Wl,--gc-sections --specs=nano.specs --specs=nosys.specs -nostartfiles`, zero `printf`/`stdio` bloat). Sections are reported in bytes as `text / data / bss` (`Flash = text + data`, `Static RAM = data + bss`):
 
-| Configuration | `newlib-nano` | Full `newlib` |
-| :--- | :--- | :--- |
-| `mini-os` | `14245 / 120 / 2620` | `38776 / 1772 / 2664` |
+- **Minimal FW**: bare vector table + Reset startup + `mini_os_schedule_init()`, 1 worker thread, 1 mutex, `mini_os_schedule_start()` (plus `start_secondary()` under SMP).
+- **Full Active FW**: exercises all enabled kernel subsystems (`thread`, `mutex`, `semaphore`, `queue`, `memory`, locks, and optional `event`, `timer`, `permission`, `topic`, `mbox`, `mpu`, `workqueue`, `EDF`/`SCHED_DEADLINE`).
+- **Archive Sum (`libmini-os.a`)**: un-GC'd sum across all compiled kernel `.c`/`.S` objects for that configuration.
+- **Heap outside `.bss`**: the kernel heap spans `__mini_os_heap_start`..`__mini_os_heap_end` via the linker script and adds `0 B` to static `.bss`. *(For the earlier 4-backend `mini_tree` integration benchmark, see [memory_footprint.md](../../../docs/en/memory_footprint.md) §4.)*
 
-- **Smallest `text`**: ~3 KB smaller than FreeRTOS and ~3.6 KB smaller than RT-Thread (`newlib-nano`).
-- **Smallest `bss`, independent of heap size**: the heap lives in its own linker region outside `.bss` (whereas FreeRTOS `ucHeap` and RT-Thread `rtt_heap` reside in `.bss`), leaving framework `.bss` at 2620 B.
+### 9.1 Cross-Architecture & SMP Build Matrix (vs `HEAD` Pre-Wave-1/2 Baseline `5e9ee3c`)
+
+| Build Profile | Archive (`libmini-os.a`) `text / data / bss` | Minimal FW `text / data / bss` | Full Active FW `text / data / bss` | Full Flash / Static RAM | Wave 1+2 Δ vs `5e9ee3c` (Full `Flash / RAM`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `M0 UP` Minimal (`TICK_WHEEL_OPT=0`, core only) | `12199 / 8 / 958` | `6004 / 8 / 960` | `6964 / 8 / 960` | `6,972 B / 968 B` | `+704 B / +176 B` |
+| `M0 UP` Default Core (`TICK_WHEEL_OPT=1`, core only) | `12987 / 8 / 1086` | `6716 / 8 / 1088` | `7676 / 8 / 1088` | `7,684 B / 1,096 B` | `+912 B / +176 B` |
+| `M3 UP` Full (`MPU=0`, all SW features) | `31811 / 32 / 2641` | `11420 / 32 / 1692` | `21240 / 32 / 2668` | `21,272 B / 2,700 B` | `+1,764 B / +220 B` |
+| `M4F UP` Full + MPU (all features) | `36605 / 40 / 2794` | `20944 / 40 / 1736` | `25668 / 40 / 2824` | `25,708 B / 2,864 B` | `+2,444 B / +236 B` |
+| `M7 UP` Minimal Core (optional features `0`) | `12681 / 12 / 1086` | `6620 / 12 / 1088` | `7544 / 12 / 1088` | `7,556 B / 1,100 B` | `+776 B / +176 B` |
+| `M7 UP` Full + MPU (all features; QEMU suite config) | `37011 / 40 / 2794` | `21352 / 40 / 1736` | `26080 / 40 / 2824` | `26,120 B / 2,864 B` | `+2,460 B / +236 B` |
+| `M7 SMP` 2-Core Minimal (optional features `0`) | `16747 / 12 / 2186` | `9728 / 12 / 2104` | `10676 / 12 / 2104` | `10,688 B / 2,116 B` | `+912 B / +172 B` |
+| `M7 SMP` 2-Core Full + MPU (coherent) | `42799 / 40 / 4119` | `25568 / 40 / 3204` | `30576 / 40 / 4128` | `30,616 B / 4,168 B` | `+2,640 B / +244 B` |
+| `M7 SMP` 4-Core Full + MPU (coherent; Renode config) | `42759 / 40 / 5913` | `25500 / 40 / 4988` | `30508 / 40 / 5912` | `30,548 B / 5,952 B` | `+2,640 B / +252 B` |
+| `M7 SMP` 4-Core Full + MPU (`SMP_CACHE_COHERENT=0`) | `43047 / 40 / 5913` | `25720 / 40 / 4988` | `30728 / 40 / 5912` | `30,768 B / 5,952 B` | `+2,652 B / +252 B` |
+
+Key scaling takeaways:
+
+- **Minimal UP floor**: a pure Cortex-M0 kernel core stays at **`~6.0 KB` Flash / `968 B` Static RAM** (`TICK_WHEEL_OPT=0`) or **`~6.7 KB` Flash / `1,096 B` Static RAM** (`TICK_WHEEL_OPT=1`).
+- **UP → SMP 2-Core cost**: enabling `MINI_OS_SMP=1` with `MINI_OS_CPU_NUM=2` adds **`+3,132 B` Flash / `+1,016 B` Static RAM** in minimal core builds (or **`+4,496 B` Flash / `+1,304 B` Static RAM** in Full + MPU builds) for per-core scheduler structs (`g_cpu_sched[]`), IPI mailboxes, striped spinlocks, and SMP wake/migration logic.
+- **2-Core → 4-Core scaling**: adding 2 more SMP cores (`2 → 4`) adds **`0 B` extra Flash** (`-68 B` code layout diff) and **`+1,784 B` Static RAM** (`~892 B` per additional core: `688 B` `g_cpu_sched[c]` + `172 B` `s_wq[c]` + IPI/sched-lock slots). Disabling hardware cache coherency (`MINI_OS_SMP_CACHE_COHERENT=0` on M7) adds **`+220 B` Flash / `0 B` RAM**.
+- **Wave 1 + Wave 2 footprint delta**: static RAM rose primarily by **`+180 B` (`s_system_memory`)** from the 23-bin `O(1)` segregated allocator (`bin_bitmap` + `free_bins[23]`) plus Wave 1 object-safety hardening; Flash rose **`+704 B`..`+2,652 B`** across the bin allocator, SMP single-core fast paths, ranked mutex waitlists, and MPU/permission hardening.
+
+### 9.2 Per-Module Object Breakdown (`text / data / bss`, Bytes)
+
+| Module | `M7 UP Minimal` | `M7 UP Full + MPU` | `M7 SMP-2C Minimal` | `M7 SMP-4C Full (Coh)` |
+| :--- | :--- | :--- | :--- | :--- |
+| `schedule.c` | `3216 / 0 / 797` | `5178 / 0 / 853` | `6200 / 0 / 1873` | `8790 / 0 / 3389` |
+| `thread.c` | `2610 / 0 / 16` | `5876 / 4 / 28` | `3228 / 0 / 24` | `6622 / 4 / 52` |
+| `memory.c` | `1973 / 4 / 265` | `1973 / 4 / 265` | `2079 / 4 / 281` | `2079 / 4 / 281` |
+| `mutex.c` | `1850 / 0 / 0` | `2376 / 4 / 8` | `1966 / 0 / 0` | `2498 / 4 / 8` |
+| `queue.c` | `1156 / 0 / 0` | `1386 / 0 / 0` | `1232 / 0 / 0` | `1462 / 0 / 0` |
+| `semaphore.c` | `876 / 0 / 0` | `1274 / 4 / 8` | `974 / 0 / 0` | `1368 / 4 / 8` |
+| `port.c` + `port.S` | `1000 / 8 / 8` | `1296 / 12 / 12` | `1068 / 8 / 8` | `1372 / 12 / 24` |
+| `timer.c` *(opt)* | `—` | `3377 / 8 / 1409` | `—` | `3385 / 8 / 1421` |
+| `event.c` *(opt)* | `—` | `1616 / 0 / 0` | `—` | `1716 / 0 / 0` |
+| `permission.c` *(opt)* | `—` | `2652 / 0 / 8` | `—` | `2864 / 0 / 8` |
+| `topic.c` *(opt)* | `—` | `2460 / 0 / 0` | `—` | `2594 / 0 / 0` |
+| `mbox.c` *(opt)* | `—` | `3596 / 0 / 0` | `—` | `3742 / 0 / 0` |
+| `mpu.c` *(opt)* | `—` | `2554 / 4 / 29` | `—` | `2706 / 4 / 32` |
+| `workqueue.c` *(opt)* | `—` | `1397 / 0 / 174` | `—` | `1561 / 0 / 690` |
+
+### 9.3 Core Kernel Type Sizes (`sizeof`, Bytes)
+
+| Type / Array | `M0/M7 UP Minimal` | `M7 UP Full + MPU` | `M7 SMP-2C Minimal` | `M7 SMP-4C Full + MPU` | Δ vs `5e9ee3c` (Full SMP-4C) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `mini_os_thread_t` (TCB) | `156` | `368` | `172` | `380` | `+12` (`last_core`, `wait_lock`, alignment) |
+| `mini_os_cpu_sched_t` / `g_cpu_sched[]` | `652` / `652` | `688` / `688` | `652` / `1304` | `688` / `2752` | `0` (`-4 B` on Minimal UP) |
+| `mini_os_memory_t` (pool / global heap) | `264` | `264` | `280` | `280` | `+180` (`free_bins[23]` + `bin_bitmap`) |
+| `mini_os_event_t` | `—` | `96` | `—` | `96` | `+68` (`uint16_t bit_refs[32]` + `obj`) |
+| `mini_os_mutex_t` | `64` | `100` | `64` | `100` | `+8` (`obj.magic` + embedded sem) |
+| `mini_os_semaphore_t` | `48` | `64` | `48` | `64` | `+4` (`obj` growth under `PERMISSION=1`) |
+| `mini_os_queue_t` | `60` | `72` | `60` | `72` | `+4` (`obj` growth under `PERMISSION=1`) |
+| `mini_os_timer_t` | `—` | `84` | `—` | `84` | `+4` (`obj` growth under `PERMISSION=1`) |
+| `mini_os_topic_t` / `mini_os_mbox_t` | `—` / `—` | `204` / `224` | `—` / `—` | `204` / `224` | `+12` / `+12` |
+| `mini_os_obj_t` / `mini_os_smp_lock_t` | `2` / `8` | `12` / `8` | `2` / `16` | `12` / `16` | `+4` / `0` |
+
+> *(Reference: full test suite ELFs including all test harnesses, UART `8 KB` `newlib` arena, and multi-hundred-KB stress contexts link to `109372 / 136 / 28308` on `test/qemu/build/mini_os_qemu` and `63976 / 120 / 892176` on `test/smp/build/app/mini_os_smp_renode`.)*
 
 ---
 
@@ -369,7 +425,7 @@ cd lib/mini-os
 cmake --preset Debug
 cmake --build --preset Debug
 
-./test/qemu/run.sh   # Single-core Cortex-M7 kernel suite (11 phases, 221 checks)
+./test/qemu/run.sh   # Single-core Cortex-M7 kernel suite (11 phases, 225 checks)
 ./test/smp/run.sh    # 4-core Cortex-M7 Renode SMP suite (12 cases, 45 checks)
 ```
 
