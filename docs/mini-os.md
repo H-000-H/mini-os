@@ -37,13 +37,14 @@
 
 | Subsystem | Capabilities |
 | :--- | :--- |
-| Scheduling | 32-level priority preemption, O(1) ready bitmap, same-priority rotation, optional round-robin time slicing, and optional deadline scheduling (same-priority EDF and global `SCHED_DEADLINE` with CBS + GRUB reclaiming + miss reporting) |
-| Thread | Dynamic and static creation/deletion, suspend/resume, dynamic priority change (with PI rollback), cleanup callback, idle hook, and optional detach/join |
-| Sync | Counting/binary semaphores, optional recursive mutexes with chained priority and deadline inheritance, and optional 32-bit bitmap event objects |
-| Communication | Fixed-size message queues (blocking send/receive and ISR variants) |
-| Timer | Optional `HARD` (tick/ISR context) and `SOFT` (dedicated service thread) timers on a separate timer wheel |
-| Memory | First-fit heap (splitting, adjacent coalescing, dual-magic double-free detection) plus optional slab allocator over linker-defined heap bounds |
-| Critical sections | `PRIMASK` full masking or `BASEPRI` threshold (`MINI_OS_IRQ_MAX_SYSCALL_PRIORITY`) |
+| Scheduling | 32-level priority preemption, O(1) CTZ ready bitmap, single-core or SMP per-core runqueues (`MINI_OS_SMP`) with affinity/load-pick/idle-pull migration, uniform SMP time slicing with no-peer skip, 31-slot prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT`), and optional EDF / `SCHED_DEADLINE` (CBS + GRUB reclaiming + O(1) head/tail fast paths) |
+| Thread | Dynamic and static creation (including affinity-bound and MPU-sandboxed unprivileged threads), suspend/resume, dynamic priority & timeslice changes (with PI rollback), cleanup callback, idle hook, and optional detach/join |
+| Sync | Counting/binary semaphores, optional recursive mutexes with chained PI/DI and remote-core IPI preemption, optional 32-bit bitmap event objects, and unified SMP-aware `critical.h`/`spinlock.h` locks |
+| Communication | Fixed-size message queues (`queue`), one-to-many pub-sub state topics (`topic`), zero-copy ownership-transfer mailboxes (`mbox`), coalesced bitmap + MPSC payload IPI mailboxes (`ipi`), and lock-free per-core bottom-half workqueues (`workqueue`) |
+| Protection | Optional per-object whitelist (`MINI_OS_PERMISSION`) with `thread_uid` anti-spoofing and global payload verify hook, plus ARMv7-M hardware MPU sandbox (`MINI_OS_MPU`) with `.mini_os_syscalls` `SVC` gate and `MemManage` single-thread fault isolation |
+| Timer | Optional `HARD` (tick/ISR context) and `SOFT` (dedicated service thread) timers on a separate timer wheel (`phased`/`defer`/`coalesce`) |
+| Memory | Address-sorted first-fit heap (splitting, adjacent coalescing, power-of-2 aligned `mini_os_malloc_aligned`, dual-magic double-free detection) plus optional slab allocator over linker-defined heap bounds |
+| Port layer | ARM Cortex-M0/M0+/M3/M4/M7 pure `.S` port (`port.S`, zero inline asm in C): `PRIMASK`/`BASEPRI`, lazy/SMP FPU, D-Cache/I-Cache ops, SMP secondary core init, and MSP sentinel |
 | Portability | Freestanding builtins for GCC/Clang with an ISO C11 `_Generic` IRQ-masked atomic fallback |
 
 ---
@@ -52,11 +53,15 @@
 
 Core implementation: `lib/mini-os/src/schedule.c`.
 
-### 2.1 Ready Bitmap and O(1) Selection
+### 2.1 Ready Bitmap, Per-Core SMP Runqueues, and Affinity
 
 - **32 priority levels**, where **smaller numbers mean higher priority** (`0` = highest, `MINI_OS_PRIORITY - 1` = `31` = idle; RT-Thread style, opposite of FreeRTOS).
-- Ready bitmap `g_priority` fits in a single 32-bit word; `mini_os_get_highest_priority()` selects the highest ready level in O(1) via CTZ (count trailing zeros).
-- Each level owns a circular sentinel-headed doubly linked list `g_ready_running_list[MINI_OS_PRIORITY]`; equal-priority threads rotate past the sentinel.
+- **Per-core private scheduler state (`g_cpu_sched[MINI_OS_CPU_NUM]`)**: when `MINI_OS_SMP = 0`, `CPU_NUM = 1`; when `MINI_OS_SMP = 1` (`2..32` cores), each core owns an independent 32-bit priority bitmap, `ready_running_list[MINI_OS_PRIORITY]`, time wheel, per-core `dl_ready_list` / CBS bandwidth admission, and striped core lock (`s_sched_locks[core]`).
+- **O(1) selection & time-slice skip**: `MINI_OS_CTZ` picks the highest ready level in O(1). Under `MINI_OS_TIME_SLICE = 1` (enabled automatically on SMP with uniform `MINI_OS_DEFAULT_TIME_SLICE = 5`), if a thread reaches quantum exhaustion with no peer ready at that priority (`next->next == list`), `mini_os_tick_slice_decrement()` replenishes its slice and skips the spurious PendSV switch.
+- **Affinity & SMP load balancing**:
+  - `mini_os_thread_create_affinity[_static]()` and `mini_os_thread_set_affinity()` restrict runnable placement to `cpu_mask & MINI_OS_CPU_AFFINITY_ALL`.
+  - Newly woken/created threads select the least-loaded allowed core via `mini_os_schedule_pick_core()`; idle cores steal work from busy peers via `mini_os_schedule_idle_pull()` (respecting `cpu_affinity`, `MINI_OS_SMP_MIGRATE_COOLDOWN_TICKS` anti-pingpong cooldown, and `MINI_OS_SMP_DL_MIGRATE_THRESHOLD_PCT` minimum admitted bandwidth for `SCHED_DEADLINE` tasks).
+  - Setting `MINI_OS_SMP_PER_CORE_SYSTICK = 1` (default) lets secondary cores run local SysTick timers; setting `0` drives secondary ticks from Core 0 via `MINI_OS_IPI_OP_TICK`.
 
 ### 2.2 Thread Time Wheel
 
@@ -74,22 +79,25 @@ Thread delays and synchronization timeouts share `s_wheel[MINI_OS_TICK_WHEEL]`, 
 
 | Exception | Priority | Role |
 | :--- | :--- | :--- |
-| PendSV | `0xFF` (lowest) | Context switch (`port.S`, Thread mode on PSP, privileged) |
+| PendSV | `0xFF` (lowest) | Context switch (`port.S`, Thread mode on PSP, privileged or `nPRIV=1` when sandboxed) |
 | SysTick | `0xFE` | Tick processing (thread wheel, time slice, timer wheel) |
+| SVC | Vector | Controlled privilege elevation (`MINI_OS_SVC_RAISE_PRIVILEGE = 0xFE` from `.mini_os_syscalls`) and user `g_svc_cb` dispatch |
+| MemManage | Fault | (`MINI_OS_MPU = 1`) Terminates offending unprivileged thread via `memmanage_handler()` / `mini_os_mpu_memmanage_c()` without halting the kernel |
 
-- **ISR wake-ups never switch context inline**: `mini_os_schedule_yield_isr()` checks the ready state and pends PendSV (tail-chained on exception exit) only when preemption is needed. Every ISR wake path—including `mini_os_systick_handler()`, `timer.c`, and all `*_isr` APIs (`mini_yield_from_isr()`)—must call it explicitly.
-- **PSP transition via `EXC_RETURN`**: `mini_os_schedule_start()` stays on MSP so the first PendSV stacks onto a valid MSP. Before returning, `pendsv_handler` sets `EXC_RETURN` bit 2 to return to Thread mode on PSP, letting hardware update `CONTROL.SPSEL` atomically without exposing the initial `PSP = 0` marker.
+- **ISR wake-ups never switch context inline**: `mini_os_schedule_yield_isr()` checks the ready state and pends PendSV (tail-chained on exception exit) only when preemption is needed. Every ISR wake path—including `mini_os_systick_handler()`, `timer.c`, `ipi.c`, and all `*_isr` APIs (`mini_yield_from_isr()`)—must call it explicitly.
+- **PSP transition via `EXC_RETURN`**: `mini_os_schedule_start()` stays on MSP so the first PendSV stacks onto a valid MSP. Before returning, `pendsv_handler` selects Thread mode on PSP (`EXC_RETURN`) and applies `thread->is_unprivileged` (`CONTROL.nPRIV`), letting hardware update `CONTROL.SPSEL` atomically without exposing the initial `PSP = 0` marker.
 
 ### 2.4 System Threads and Constructor Order
 
 | Entity | Priority | Notes |
 | :--- | :--- | :--- |
-| Idle thread | `MINI_OS_PRIORITY - 1` (31) | Lowest priority (`0..31` valid); reaps detached corpses and checks the MSP stack sentinel |
+| Idle thread | `MINI_OS_PRIORITY - 1` (31) | Lowest priority (`0..31` valid); reaps detached corpses, pulls SMP work when idle, and checks per-core MSP sentinels |
 | `SOFT` timer thread | `MINI_OS_PRIORITY - 2` (30) | One step above idle so priority-based lookups never land in the idle loop; spawned lazily |
-| FPU enable | ctor `100` | `0..100` reserved for system init; enables CP10/CP11 before any FP instruction |
-| CPUID probe | ctor `101` | Verifies Cortex-M part number before threads are created (§6.2) |
-| Stack sentinel | ctor `102` | Plants magic word at `__mini_os_heap_end` (§6.3) |
-| Idle thread init | ctor `105` | Initializes idle TCB and stack |
+| Workqueue worker(s) | `MINI_OS_WORKQUEUE_TASK_PRIORITY` (`1`) | Per-core bottom-half worker threads pinned 1:1 (`MINI_OS_WORKQUEUE`) |
+| FPU enable | ctor `101` | Enables CP10/CP11 (and disables SMP lazy stacking when `MINI_OS_SMP = 1`) before any FP instruction |
+| CPUID probe | ctor `102` | Verifies Cortex-M part number before threads are created (§6.2) |
+| Stack sentinel | ctor `103` | Plants `MINI_OS_STACK_MAGIC` at `__mini_os_heap_end` (§6.3) |
+| Idle thread init | ctor `105` | Initializes per-core idle TCBs and stacks |
 | Name registries | ctor `110–112` | Thread, semaphore, and mutex registries (`MINI_OS_FIND_BY_NAME`) |
 | Timer module init | ctor `113` | Initializes software timer wheel (`MINI_OS_TIMER`) |
 
@@ -144,6 +152,7 @@ Two independent switches—both `0` (off) by default—add deadline scheduling. 
 - **Deadline inheritance (`MINI_OS_THREAD_EDF` / `MINI_OS_THREAD_DEADLINE`)**: the owner tracks the earliest waiter deadline in `dl_deadline_inherit` without modifying its own `dl_deadline_time` (preserving CBS accounting), ordering at `min(dl_deadline_time, dl_deadline_inherit)`.
 - **DL class promotion (`MINI_OS_THREAD_DEADLINE`)**: because `SCHED_DEADLINE` outranks all 32 fixed priorities, an ordinary owner with `dl_deadline_inherit != 0` is temporarily queued on `s_dl_ready_list` (`mini_os_dl_scheduled()`) without a CBS reservation (never throttled or replenished).
 - **Chained propagation and rollback**: priority and deadline boosts walk `wait_mutex` pointers up to `MINI_OS_MUTEX_PI_CHAIN_MAX` hops (bounding wait cycles); `mini_os_thread_set_priority()` and `mini_os_thread_set_deadline()` recompute effective values against `hold_list`.
+- **Immediate cross-core PI preemption (`MINI_OS_SMP = 1`)**: when propagation boosts a `READY` or `RUNNING` owner residing on another core (or remote `mini_os_thread_set_priority()` / `mini_os_thread_set_deadline()` relinks a remote runnable thread), `mini_os_thread_sched_attrs_apply()` triggers `mini_os_schedule_preempt_core(target_core)` after dropping scheduler locks so the remote core receives `MINI_OS_IPI_OP_RESCHED` and preempts any intermediate-priority thread immediately rather than waiting up to one tick.
 - **Structure and deletion**: embeds a binary semaphore with optional recursion (`is_recursive` + depth); `mini_os_mutex_delete()` wakes waiters as timeout-equivalent and clears their `wait_mutex` pointers.
 
 ### 3.4 Event Object (`event.c`, Optional)
@@ -155,6 +164,31 @@ Two independent switches—both `0` (off) by default—add deadline scheduling. 
 - **API**: `mini_os_event_create()` / `_create_static()` / `_delete()` / `_delete_static()` / `_enable_kill()`, `mini_os_event_set()` / `_set_isr()` / `_set_all()`, `mini_os_event_get()` / `_clear()` / `_set_auto_clear()`, `mini_os_event_wait()`. Notification-style inline aliases: `give`, `give_isr`, `give_all`, `take`, `take_all`, `try_take` — they target OR-mode objects (on a WHOLE object `give` replaces the bitmap). `set_isr` / `give_isr` never switch context directly; call `mini_os_schedule_yield_isr()` before leaving the ISR.
 - **Lifecycle**: reference-counted like the other primitives (an in-flight call or a parked waiter rejects deletion with `MINI_OS_ERR_REJECT` unless `kill` is armed). With kill armed, parked waiters wake with `MINI_OS_ERR_DEAD` and clear their `wait_mask`.
 - Controlled by `MINI_OS_EVENT` (off by default; when disabled, `src/event.c` is excluded from the build).
+
+### 3.5 SMP Concurrency: Why Priority-Based Mutual Exclusion Fails
+
+Relying on **thread priorities, equal-priority non-preemption, or raw local interrupt masking (`cpsid i` / `__disable_irq()`) for mutual exclusion** ("priority mutual exclusion") is **fundamentally broken on SMP multi-core (`MINI_OS_SMP = 1`)**:
+
+- **True parallel execution across cores**: Threads at different priorities execute simultaneously on distinct CPU cores, so a higher priority never blocks a peer running on another core from touching shared state.
+- **SMP defaults time-slicing on**: `MINI_OS_TIME_SLICE` is forced on automatically under `MINI_OS_SMP = 1` (default quantum `5`), so equal-priority threads rotate preemptively as well.
+- **Local IRQ masking stops only the current core**: `mini_os_irq_save()` / `cpsid i` only blocks interrupts on one CPU; concurrent writers on other cores bypass it completely.
+
+**Required patterns:**
+
+- **All new or portable multi-core code**: Use explicit synchronization primitives — `mini_os_mutex_*`, `mini_os_semaphore_*`, `mini_os_spinlock_*` (`inc/critical.h`), `MINI_OS_ENTER_CRITICAL()` / `MINI_OS_ENTER_CRITICAL_STRICT()`, `mini_os_queue_*` / `mini_os_mbox_*` / `mini_os_topic_*`, or `MINI_OS_ATOMIC_*` (`inc/redef.h`).
+- **Unmodified legacy single-core (UP) code**: If a legacy module structurally assumes single-core non-preemptive priority ordering between a fixed group of threads without locks, keep that code unmodified by pinning those cooperating threads to **the same single core** via `mini_os_thread_create_affinity[_static]()` or `mini_os_thread_set_affinity()` (e.g. mask `(1u << 0)`) and disabling time-slicing on them via `mini_os_thread_set_timeslice(thread, 0u)` (still replace any raw `cpsid i` sharing data with external ISRs/cores with `MINI_OS_ENTER_CRITICAL[_STRICT]()`).
+
+### 3.6 Object Whitelist (`permission.c`), Guarded IPC (`topic.c` / `mbox.c`), IPI & Workqueue
+
+- **Per-object thread whitelist (`MINI_OS_PERMISSION`)**:
+  - Attaches an optional `mini_os_permission_t` descriptor (`mini_os_permission_enable[_static]()`) to `mini_os_obj_t`. Without enabling, existing primitives execute with zero access checks; once enabled, access defaults to deny-all and checks `MINI_OS_PERM_READ` / `MINI_OS_PERM_WRITE` / `MINI_OS_PERM_RW` against both TCB pointer and monotonic `thread_uid` (preventing TCB address reuse spoofing).
+  - Supports runtime `add()`, `remove()` (immediately evicts parked waiters with `MINI_OS_ERR_PERM`), `clear()`, `set_isr_allowed()`, and permanent `seal()`.
+  - Single global `mini_os_permission_set_verify_hook()` computes/verifies digests (e.g. FNV-1a, hardware CRC, or SHA-256 up to `MINI_OS_PERMISSION_DIGEST_SIZE`) in thread context with interrupts enabled.
+- **One-to-many state `topic` (`inc/topic.h`)**: broadcasts fixed-size snapshots (`publish[_isr]()`, `read[_cursor]()`, `peek()`, `recover()`) with per-subscriber unread sequence cursors and tamper latching (`MINI_OS_ERR_CORRUPT`).
+- **Zero-copy ownership `mbox` (`inc/mbox.h`)**: transfers exclusive buffer ownership across `FREE -> FILLING -> PENDING -> CLAIMED -> FREE` (`acquire_send()` -> `post()` -> `claim()` -> `release()`, plus `recover()`), revoking sender access on `post()`, checking read-only `const`-cast mutations on `release()`, and automatically recovering dead holders (`FILLING` / `CLAIMED`) if a thread exits or faults.
+- **Cross-core IPI (`inc/ipi.h`) & lock-free per-core workqueue (`inc/workqueue.h`, `MINI_OS_WORKQUEUE`)**:
+  - `mini_os_ipi_send()` ORs coalesced `MINI_OS_IPI_OP_*` flags into target `pending_mask`; `mini_os_ipi_send_msg()` enqueues payload structs onto a lock-free MPSC stack drained by `mini_os_ipi_handler()`.
+  - Each core owns a lock-free MPSC bottom-half workqueue with CLZ descending priority bitmap + per-priority FIFO + `RERUN` resubmission coalescing (`mini_os_work_bind[_core]()`, `mini_os_work_submit[_core]()`, `MINI_OS_WORK_CORE_ANY`). Under `mini_tree`, enabling `CONFIG_BH_WORK_QUEUE` auto-selects `CONFIG_MINI_OS_WORKQUEUE` and `bh/work_queue.h` forwards inline.
 
 ---
 
@@ -176,10 +210,10 @@ Implementation: `lib/mini-os/src/timer.c`. Timers run on an **independent timer 
 
 Implementation: `lib/mini-os/src/memory.c` and `inc/mem_heap.h`.
 
-- **Heap allocator**: first-fit search with block splitting (when remainder ≥ header + 16 B), full-list adjacent free-block coalescing on `free`, incremental O(1) `free_size` tracking, and dual-magic corruption/double-free detection (`0xA5A5A5A5` allocated, `0x5A5A5A5A` free).
+- **Heap allocator**: address-sorted first-fit search with block splitting (when remainder ≥ header + 16 B), O(1) neighbor coalescing on `free`, incremental O(1) `free_size` tracking, power-of-2 aligned allocation (`mini_os_memory_alloc_aligned()` / `mini_os_malloc_aligned()`, freed cleanly via `mini_os_free()`), and dual-magic corruption/double-free detection (`0xA5A5A5A5` allocated, `0x5A5A5A5A` free).
 - **Linker-defined region**: `lib/mini-os/mini-os-heap.ld` defines `__mini_os_heap_start` and `__mini_os_heap_end` between `.bss` and the MSP stack, so **the heap does not inflate `.bss`** (unlike FreeRTOS `ucHeap` or RT-Thread `rtt_heap`).
 - **Optional slab allocator**: size classes 16/32/64/128/256 B (plus 512 B with `MINI_OS_SLAB_LONG`) in 2 KiB pages, backed either by `1 / MINI_OS_SLAB_PROPORTION` of the heap (default `1/4`) or a dedicated static buffer (`MINI_OS_SLAB_STATIC`); larger allocations fall back to the free list.
-- **Standalone bare-metal reuse & ISR safety**: `memory.c` has no scheduler dependency and can back bare-metal `mini_malloc`/`mini_calloc`/`mini_free` via `CONFIG_OS_BARE_MINI_OS_MEM`, initializing lazily on first allocation (`mini_os_heap_ensure_init()`). Allocations and frees guard the free list with `mini_os_irq_save/restore` and are ISR-safe once initialized—ensure the very first allocation (or an explicit `mini_os_heap_ensure_init()` call) runs in startup/thread context, never from an ISR.
+- **Standalone bare-metal reuse & SMP/ISR safety**: `memory.c` has no scheduler dependency and can back bare-metal `mini_malloc`/`mini_calloc`/`mini_free` via `CONFIG_OS_BARE_MINI_OS_MEM`, initializing lazily on first allocation (`mini_os_heap_ensure_init()`). Pool and heap lists use `mini_os_lock_enter/exit` (collapsing to `mini_os_irq_save/restore` on single-core, and SMP IRQ-masked spinlocks under `MINI_OS_SMP = 1`), safe from ISRs once initialized in startup/thread context.
 
 ---
 
@@ -210,7 +244,23 @@ Constructor `101` reads `SCB->CPUID` (`0xE000ED00`) bits `[15:4]` and halts imme
 
 ### 6.4 Critical Sections
 
-Compile-time choice between `PRIMASK` (masks all maskable IRQs) and `BASEPRI` (M3/M4/M7; masks IRQs with NVIC priority ≥ `MINI_OS_IRQ_MAX_SYSCALL_PRIORITY`). Kernel and backend slot-pool critical sections use nestable `mini_os_irq_save/restore`.
+Compile-time choice between `PRIMASK` (masks all maskable IRQs) and `BASEPRI` (M3/M4/M7; masks IRQs with NVIC priority ≥ `MINI_OS_IRQ_MAX_SYSCALL_PRIORITY`). Kernel and backend slot-pool critical sections use nestable `mini_os_irq_save/restore` or fine-grained `mini_os_smp_lock_t` locks. Application critical sections and spinlocks unify in `inc/critical.h` (`mini_os_spinlock_*` and `MINI_OS_ENTER_CRITICAL[_STRICT]()`): on single-core (`MINI_OS_SMP = 0`) they collapse to nestable IRQ masking, while under `MINI_OS_SMP = 1` they pair local IRQ masking with a same-core recursive atomic CAS lock across cores.
+
+### 6.5 ARMv7-M Hardware MPU Sandbox (`MINI_OS_MPU`, M3/M4/M7 Only)
+
+- **Mixed-privilege layout (`MPU_CTRL = ENABLE | PRIVDEFENA`)**: privileged threads and ISRs keep default background memory access, while unprivileged threads (`mini_os_thread_create_unprivileged[_static]()`, `CONTROL.nPRIV = 1`) see only:
+  - **Region 0**: Flash RX (`.text`/`.rodata`, base/size configurable via `MINI_OS_MPU_FLASH_BASE` / `MINI_OS_MPU_FLASH_SIZE`).
+  - **Region 1**: Optional shared window (`mini_os_mpu_set_shared_region()`), synchronized across SMP cores via `MINI_OS_IPI_OP_MPU_SYNC`.
+  - **Region 2**: Power-of-2 aligned PSP stack (`RW + XN`).
+  - **Regions 3..7**: Up to `MINI_OS_MPU_REGION_SLOTS` (default `5`) dynamic per-thread slots swapped on context switch (automatically opened/revoked around `mbox` `acquire_send` / `post` / `claim` / `release`).
+- **Transparent `.mini_os_syscalls` `SVC` gate**: standard public thread, sync, `topic`, and `mbox` APIs dispatch transparently via `mini_os_syscall()` when `CONTROL.nPRIV == 1`. `svc_handler` checks that stacked `PC` lies within `[__mini_os_syscalls_start, __mini_os_syscalls_end)` before elevating privilege (`SVC #0xFE`), validates user pointers via `mini_os_mpu_ptr_accessible()`, and restores `nPRIV = 1` on exit.
+- **Single-thread `MemManage` isolation**: `memmanage_handler` -> `mini_os_mpu_memmanage_c()` invokes any hook registered with `mini_os_mpu_set_fault_hook()` and terminates only the offending unprivileged thread via `mini_os_thread_fault_terminate()` while releasing held mutexes and dirty `mbox` buffers.
+
+### 6.6 SMP Bringup, Cache & `port.S` Assembly Layer
+
+- All assembly primitives live in `arch/arm/cortex-m/port/port.S` (zero inline asm in kernel C).
+- Secondary cores initialize per-core FPU/MPU/sentinel state via `mini_os_schedule_start_secondary()` (`mini_os_port_core_id()`, weak SoC overrides when needed).
+- When `MINI_OS_SMP = 1`, `mini_os_port_fpu_init()` disables lazy FPU stacking (`FPCCR.LSPEN = 0`, eager state save on `pendsv_handler`) so FP registers never remain stale across core migration. Set `MINI_OS_SMP_CACHE_COHERENT = 0` on non-coherent Cortex-M7 SMP chips to invoke `mini_os_dcache_ops()` on cross-core handoffs.
 
 ---
 
@@ -244,12 +294,17 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_THREAD_DETACH` | `bool` / `n` | Thread `detach`/`join` support (adds corpse fields to TCB) |
 | `MINI_OS_THREAD_EDF` | `bool` / `n` | Same-priority EDF ordering (§2.5 A) |
 | `MINI_OS_THREAD_DEADLINE` | `bool` / `n` | Global `SCHED_DEADLINE` class (§2.5 B) |
+| `MINI_OS_MUTEX_PI_CHAIN_MAX` | `int` / `8` | Max mutex PI propagation hops / cycle guard (`1..32`) |
 | `MINI_OS_FIND_BY_NAME` | `bool` / `n` | Name registries for threads, semaphores, and mutexes |
 | `MINI_OS_LONG_TIME` | `bool` / `n` | 64-bit tick counter |
 | `MINI_OS_STACK_OVERFLOW_CHECK` | `bool` / `n` | MSP stack sentinel (requires `mini-os-heap.ld`) |
-| `MINI_OS_USE_FPU` | `bool` / `y` | Lazy FPU context save on CM4F/CM7 (keep enabled under hard-float ABI) |
-| `MINI_OS_PERMISSION` (+ `_DIGEST_SIZE`) | `bool` / `n` | Per-object thread whitelist (`permission`), single global payload verify hook, `topic` pub-sub IPC, and zero-copy `mbox` IPC |
-| `MINI_OS_MPU` (+ `_REGION_SLOTS`) | `bool` / `n` | ARMv7-M hardware MPU sandbox (`M3`/`M4`/`M7` only), `.mini_os_syscalls` `SVC` gate, and `MemManage` single-thread fault isolation |
+| `MINI_OS_USE_FPU` | `bool` / `y` | FPU context save on CM4F/CM7 (eager when SMP is on) |
+| `MINI_OS_PERMISSION` (+ `_DIGEST_SIZE`, `TOPIC/MBOX_NAME_LEN`) | `bool` / `n` | Per-object thread whitelist (`permission`), single global payload verify hook, `topic` pub-sub IPC, and zero-copy `mbox` IPC |
+| `MINI_OS_MPU` (+ `_REGION_SLOTS`, `_FLASH_BASE/_SIZE`) | `bool` / `n` | ARMv7-M hardware MPU sandbox (`M3`/`M4`/`M7` only), `.mini_os_syscalls` `SVC` gate, and `MemManage` single-thread fault isolation |
+| `MINI_OS_WORKQUEUE` (+ `_PRIO_LEVELS`, `_TASK_STACK_SIZE`, `_TASK_PRIORITY`) | `bool` / `n` | Per-core lock-free MPSC interrupt bottom-half workqueue (auto-selected by `BH_WORK_QUEUE` under `OS_MINI_OS`) |
+| `MINI_OS_SMP` (+ `_CPU_NUM`, `_MIGRATE_COOLDOWN_TICKS`, `_DL_MIGRATE_THRESHOLD_PCT`) | `bool` / `n` | Symmetric multi-core scheduler (`CPU_NUM` `2..32`, idle pull, cooldown & DL threshold) |
+| `MINI_OS_SMP_PER_CORE_SYSTICK` / `_CACHE_COHERENT` | `bool` / `y` | Secondary local SysTick (else Core 0 `IPI_OP_TICK`) and hardware D-cache coherency flag (`n` = M7 explicit flush/inv) |
+| `MINI_OS_WAIT_LOCK_BUCKETS` | `int` / `16` | Power-of-2 static spinlock stripe count for waitlists & ACLs on SMP |
 | `ARCH` | *(derived)* | Core ID (`0`=M0/M0+, `1`=M3, `2`=M4, `3`=M7) derived from `PLATFORM_ARM_*`; **do not set manually** |
 
 ---
@@ -261,17 +316,18 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 Enable `CONFIG_OS_MINI_OS=y` via `menuconfig` (or `.config` + reconfigure):
 
 - `depends on !PLATFORM_RISCV && !PLATFORM_ESP32` (Cortex-M only).
-- `select USB_TUSB_OS_NONE` (TinyUSB has no `mini-os` OSAL port yet).
-- `MINI_OS_EVENT` and `MINI_OS_TIMER` default to `n` and are not auto-selected; enable them explicitly when needed.
+- `MINI_OS_EVENT`, `MINI_OS_TIMER`, `MINI_OS_PERMISSION`, and `MINI_OS_MPU` default to `n` and are not auto-selected; enable them explicitly when needed. `BH_WORK_QUEUE` automatically selects `MINI_OS_WORKQUEUE` when `OS_MINI_OS` is active.
+- TinyUSB integrates cleanly via `board/include/tusb_os_custom.h` (see [usb_tusb_port.md](../../../docs/en/usb_tusb_port.md)).
 
 ### 8.2 Mandatory Board Wiring
 
 | Hook | Requirement |
 | :--- | :--- |
 | `SysTick_Handler` | Forward to `mini_os_systick_handler()` |
-| `PendSV_Handler` | Forward to `pendsv_handler()` (**lowercase**, defined in `port.S`) |
-| Linker script | Include `lib/mini-os/mini-os-heap.ld` for `__mini_os_heap_start` / `__mini_os_heap_end` |
-| Startup code | Run `.init_array` constructors (standard on GCC/Clang) for kernel self-initialization |
+| `PendSV_Handler` | Forward to `pendsv_handler()` (**lowercase**, defined in `port.S`; `MINI_OS_VEC_*` helpers in `board/include/os_vectors.h`) |
+| `SVC_Handler` / `MemManage_Handler` | Forward to `svc_handler()` / `memmanage_handler()` when using SVC callbacks or `MINI_OS_MPU` |
+| Linker script | Include `lib/mini-os/mini-os-heap.ld` for `__mini_os_heap_start` / `__mini_os_heap_end` (and `.mini_os_syscalls` when `MINI_OS_MPU=1`) |
+| Startup code | Run `.init_array` constructors (standard on GCC/Clang) for kernel self-initialization; secondary SMP cores call `mini_os_schedule_start_secondary()` and route SoC IPI IRQ to `mini_os_ipi_handler()` |
 
 ### 8.3 Backend Shim Notes (`core/src/mini_backend_mini_os.c`)
 
@@ -287,7 +343,7 @@ Enable `CONFIG_OS_MINI_OS=y` via `menuconfig` (or `.config` + reconfigure):
 
 ### 8.4 Build Integration
 
-When `OS_BACKEND=MINI_OS`, `lib/CMakeLists.txt` adds `lib/mini-os`, which declares `project(mini-os C ASM)` directly and conditionally compiles `src/event.c`, `src/timer.c`, `src/permission.c` + `src/topic.c` + `src/mbox.c`, and `src/mpu.c` from `.config` (`CONFIG_MINI_OS_EVENT=y`, `CONFIG_MINI_OS_TIMER=y`, `CONFIG_MINI_OS_PERMISSION=y`, `CONFIG_MINI_OS_MPU=y`).
+When `OS_BACKEND=MINI_OS`, `lib/CMakeLists.txt` adds `lib/mini-os`, which declares `project(mini-os C ASM)` directly and conditionally compiles `src/event.c`, `src/timer.c`, `src/permission.c` + `src/topic.c` + `src/mbox.c`, `src/mpu.c`, and `src/workqueue.c` from `.config` (`CONFIG_MINI_OS_EVENT=y`, `CONFIG_MINI_OS_TIMER=y`, `CONFIG_MINI_OS_PERMISSION=y`, `CONFIG_MINI_OS_MPU=y`, `CONFIG_MINI_OS_WORKQUEUE=y` / `CONFIG_BH_WORK_QUEUE=y`).
 
 ---
 
@@ -304,7 +360,7 @@ Benchmark setup and four-backend comparison: [memory_footprint.md](../../../docs
 
 ---
 
-## 10. Standalone Build
+## 10. Standalone Build & Kernel Suites
 
 `mini-os` builds standalone as `libmini-os.a` (default `-mcpu=cortex-m3`, overridable via `-DMINI_OS_MCU=...`, GCC/Clang + Ninja):
 
@@ -312,9 +368,12 @@ Benchmark setup and four-backend comparison: [memory_footprint.md](../../../docs
 cd lib/mini-os
 cmake --preset Debug
 cmake --build --preset Debug
+
+./test/qemu/run.sh   # Single-core Cortex-M7 kernel suite (11 phases, 221 checks)
+./test/smp/run.sh    # 4-core Cortex-M7 Renode SMP suite (12 cases, 45 checks)
 ```
 
-Without a parent `.config`, optional modules (`event.c`, `timer.c`) compile into the archive and header switches fall back to `inc/mini_config.h` defaults.
+Without a parent `.config`, optional modules (`event.c`, `timer.c`, `permission.c`, `topic.c`, `mbox.c`, `mpu.c`, `workqueue.c`) compile into the archive and header switches fall back to `inc/mini_config.h` defaults. See [`test/README.md`](../test/README.md) for test suite details.
 
 ---
 

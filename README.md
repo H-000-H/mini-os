@@ -14,17 +14,20 @@ implementing the `arch/` port layer — the scheduler and synchronization primit
 
 | Subsystem | Capabilities |
 | :--- | :--- |
-| Scheduler | 32 priority levels (`0` = highest, RT-Thread style; `MINI_OS_PRIORITY - 1` = `31` = idle); O(1) next-thread selection via ready bitmap + CTZ; optional round-robin time slicing; 31-slot Mersenne prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT`, or classic 32-slot wheel) with Tickless idle sleep hooks; optional EDF / `SCHED_DEADLINE` scheduling |
-| Thread | Dynamic and static creation; suspend / resume; runtime priority updates (with PI rollback); `yield`; tick, millisecond, and absolute-tick delays; exit cleanup callback; dedicated idle thread and hook; optional detach / join |
+| Scheduler | 32 priority levels (`0` = highest, RT-Thread style; `MINI_OS_PRIORITY - 1` = `31` = idle); O(1) CTZ ready bitmap; single-core or SMP per-core runqueues (`MINI_OS_SMP`) with affinity, load-pick & idle pull; uniform SMP time slicing with no-peer skip; 31-slot Mersenne prime sorted wheel (`MINI_OS_TICK_WHEEL_OPT`, or classic 32-slot) with Tickless hooks; optional EDF / `SCHED_DEADLINE` with O(1) head/tail fast paths |
+| Thread | Dynamic and static creation (including affinity-bound and MPU-sandboxed unprivileged threads); suspend / resume; runtime priority & timeslice updates (with PI rollback); `yield`; tick, millisecond, and absolute-tick delays; exit cleanup callback; dedicated idle thread and hook; optional detach / join |
 | Semaphore | Counting and binary; `give` / `take` plus `*_isr` variants; `kill` support (wakes parked takers with `MINI_OS_ERR_DEAD`) |
-| Mutex | Optional recursive locking; chained priority and deadline inheritance; `kill_held` force-releases locks held by a deleted thread |
+| Mutex | Optional recursive locking; chained priority and deadline inheritance (with immediate remote-core PI IPI preemption under SMP); `kill_held` force-releases locks held by a deleted thread |
 | Event object | Optional 32-bit bitmap with OR / WHOLE match, snapshot consumption (bit 0 highest), `get` / `clear` / auto-clear, `give` / `take` aliases, ISR-safe `set`, `kill` support |
 | Queue | Fixed-size message FIFO with blocking send / receive, `*_isr` variants, and `kill` support |
 | Permission & Guarded IPC | Optional per-object thread whitelist (`mini_os_permission_*`, dynamic/static, runtime remove/evict, `seal`, `thread_uid` TCB-reuse protection) across `semaphore` / `mutex` / `queue` / `event`, single global integrity verify hook, one-to-many `topic` pub-sub state mailbox, zero-copy `mbox` ownership-transfer mailbox, and ARMv7-M hardware MPU sandbox (`MINI_OS_MPU`) |
+| IPI & Workqueue | Per-core coalesced atomic bitmap + lock-free MPSC payload IPI mailbox (`ipi.h`) and optional per-core lock-free MPSC bottom-half workqueue (`MINI_OS_WORKQUEUE`) with CLZ priority bitmap + `RERUN` coalescing |
 | Timer | Optional hard timers (tick / ISR context) and soft timers (dedicated service thread); one-shot and periodic modes with phase scattering, ISR congestion deferral (`DEFER`), and Tickless wakeup coalescing (`COALESCE`) |
-| Memory | First-fit heap with block splitting and adjacent coalescing; optional slab allocator; heap bounds supplied by the linker script |
-| Time & critical sections | Optional 64-bit tick counter; PRIMASK full masking or BASEPRI threshold critical sections |
-| Port layer | ARM Cortex-M0/M0+/M3/M4/M7 (PendSV context switch, SVC dispatch, optional lazy FPU context save, and MSP stack-overflow sentinel); `arch/risc-v/` reserved |
+| Memory | Address-sorted first-fit heap with block splitting, adjacent coalescing, and power-of-2 aligned allocation (`mini_os_malloc_aligned`); optional slab allocator; heap bounds supplied by the linker script |
+| Time & critical sections | Optional 64-bit tick counter; PRIMASK full masking or BASEPRI threshold; unified SMP-aware `inc/critical.h` spinlocks (`mini_os_spinlock_*`, `MINI_OS_ENTER_CRITICAL[_STRICT]()`) |
+| Port layer | ARM Cortex-M0/M0+/M3/M4/M7 (pure `.S` assembly in `port.S`: PendSV, `.mini_os_syscalls` `SVC` gate, `MemManage` handler, SMP secondary bringup & FPU/cache maintenance, and MSP stack-overflow sentinel); `arch/risc-v/` reserved |
+
+> **SMP Synchronization Note (`MINI_OS_SMP = 1`)**: Relying on thread priorities or equal-priority non-preemption ("priority mutual exclusion") is broken on multi-core SMP because threads run simultaneously across cores and time-slicing defaults to on. Always synchronize via `mini_os_mutex_*`, `mini_os_spinlock_*`, `MINI_OS_ENTER_CRITICAL[_STRICT]()`, or `MINI_OS_ATOMIC_*`; unmodified legacy UP code that depends on single-core priority serialization must pin cooperating threads to one core (`mini_os_thread_create_affinity` / `mini_os_thread_set_affinity`) and call `mini_os_thread_set_timeslice(thread, 0)`. See [`docs/mini-os.md` §3.5](docs/mini-os.md#35-smp-concurrency-why-priority-based-mutual-exclusion-fails).
 
 ## Configuration (Three-Tier Resolution)
 
@@ -50,6 +53,8 @@ Every option resolves in the same order:
 | Deadline scheduling | `MINI_OS_THREAD_EDF` / `MINI_OS_THREAD_DEADLINE` |
 | Permission & guarded IPC (`topic` / `mbox`) | `MINI_OS_PERMISSION` |
 | Hardware MPU sandbox & MemManage isolation (M3/M4/M7) | `MINI_OS_MPU` |
+| Lock-free per-core bottom-half workqueue | `MINI_OS_WORKQUEUE` |
+| SMP symmetric multi-core scheduling (`MINI_OS_CPU_NUM`) | `MINI_OS_SMP` |
 | Prime sorted wheel & Tickless (on by default) | `MINI_OS_TICK_WHEEL_OPT` |
 
 > Each switch has a matching `Kconfig.mini_tree` entry (`depends on OS_MINI_OS`). Enable options via
@@ -57,9 +62,10 @@ Every option resolves in the same order:
 > `=y`**, whereas `=1` is silently ignored). Passing `-DCONFIG_<NAME>=1` from a parent CMake project
 > also works and bypasses Kconfig.
 >
-> Note: `CMakeLists.txt` includes `src/timer.c` and `src/event.c` based on `.config`.
-> If you enable `MINI_OS_TIMER` or `MINI_OS_EVENT` purely via `-D` when `.config`
-> is present, add the corresponding `.c` file to `target_sources()` as well.
+> Note: `CMakeLists.txt` conditionally adds optional sources (`src/timer.c`, `src/event.c`,
+> `src/permission.c` + `src/topic.c` + `src/mbox.c`, `src/mpu.c`, `src/workqueue.c`) based on
+> `.config`. If you enable those options purely via `-D` when `.config` is present, add the
+> corresponding `.c` files to `target_sources()` as well.
 
 ## Heap Region
 
@@ -70,15 +76,18 @@ __mini_os_heap_start = .;
 __mini_os_heap_end   = _estack - 0x400;   /* reserve space for the main stack */
 ```
 
-## Build
+## Build & Tests
 
 ```sh
 cd lib/mini-os
 cmake --preset Debug          # or Release
 cmake --build --preset Debug  # produces libmini-os.a
+
+./test/qemu/run.sh            # QEMU Cortex-M7 mps2-an500 suite (11 phases, 221 checks)
+./test/smp/run.sh             # Renode 4-core Cortex-M7 s32k388 SMP suite (12 cases, 45 checks)
 ```
 
-Requires `arm-none-eabi-gcc` (or Clang) and `ninja`.
+Requires `arm-none-eabi-gcc` (or Clang) and `ninja` (plus `qemu-system-arm` / `renode` for running tests; see [`test/README.md`](test/README.md)).
 
 > The kernel relies on GNU extensions (such as `__attribute__((constructor))`); **Keil ARMCC is not
 > supported**.

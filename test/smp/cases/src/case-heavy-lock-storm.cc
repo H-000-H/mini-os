@@ -190,6 +190,147 @@ namespace smp_test::cases
             MINI_OS_ATOMIC_STORE(&ctx->timeout_ret, static_cast<std::uint32_t>(err), MINI_OS_RELEASE);
             ctx->done->signal();
         }
+
+        /* Cross-core immediate preemption test: READY holder pinned on core 1 behind a timeslice=0 hog. */
+        alignas(8) mini_os_uint32_t s_pi_preempt_stacks[3][768];
+        mini_os_thread_t            s_pi_preempt_tcbs[3];
+
+        struct PiPreemptCtx
+        {
+            mini_os_mutex_t         mtx{};
+            mini_os_semaphore_t     hog_armed_sem{};
+            mini_os_semaphore_t     holder_ready_sem{};
+            mini_os_semaphore_t     hog_running_sem{};
+            mini_os_atomic_uint32_t stop_hog{0u};
+            mini_os_atomic_uint32_t hog_spins{0u};
+            mini_os_atomic_uint32_t holder_ran{0u};
+            mini_os_atomic_uint32_t boosted_prio{99u};
+            mini_os_atomic_uint32_t pre_holder_ran{99u};
+            mini_os_atomic_uint32_t pre_spins{0u};
+            mini_os_atomic_uint32_t lock_err{999u};
+            mini_os_atomic_uint32_t lock_ticks{999u};
+            harness::DoneBarrier    done{};
+        };
+
+        void pi_preempt_hog_worker(void* raw)
+        {
+            auto* ctx = static_cast<PiPreemptCtx*>(raw);
+            (void)mini_os_thread_set_timeslice(mini_os_thread_get_current(), 0u);
+            (void)mini_os_semaphore_give(&ctx->hog_armed_sem);
+            (void)mini_os_semaphore_take(&ctx->holder_ready_sem, MINI_OS_WAIT_FOREVER);
+
+            /* Holder is now READY at prio 14 underneath us (prio 10, timeslice 0) on core 1. */
+            (void)mini_os_semaphore_give(&ctx->hog_running_sem);
+            while (MINI_OS_ATOMIC_LOAD(&ctx->stop_hog, MINI_OS_ACQUIRE) == 0u)
+                (void)MINI_OS_ATOMIC_ADD_FETCH(&ctx->hog_spins, 1u, MINI_OS_RELAXED);
+
+            ctx->done.signal();
+        }
+
+        void pi_preempt_holder_worker(void* raw)
+        {
+            auto* ctx = static_cast<PiPreemptCtx*>(raw);
+            (void)mini_os_mutex_lock(&ctx->mtx, MINI_OS_WAIT_FOREVER);
+            /* Giving holder_ready_sem wakes higher-prio hog on core 1 and preempts us to READY. */
+            (void)mini_os_semaphore_give(&ctx->holder_ready_sem);
+
+            mini_os_uint8_t prio = 99u;
+            (void)mini_os_thread_get_priority(mini_os_thread_get_current(), &prio);
+            MINI_OS_ATOMIC_STORE(&ctx->boosted_prio, prio, MINI_OS_RELEASE);
+            MINI_OS_ATOMIC_STORE(&ctx->holder_ran, 1u, MINI_OS_RELEASE);
+            (void)mini_os_mutex_unlock(&ctx->mtx);
+            ctx->done.signal();
+        }
+
+        void pi_preempt_booster_worker(void* raw)
+        {
+            auto* ctx = static_cast<PiPreemptCtx*>(raw);
+            (void)mini_os_semaphore_take(&ctx->hog_running_sem, 5000);
+            /* Wait to a fresh tick edge so hog saturates core 1 across ticks before we boost. */
+            (void)mini_os_thread_delay_tick(1);
+
+            const std::uint32_t spins = MINI_OS_ATOMIC_LOAD(&ctx->hog_spins, MINI_OS_ACQUIRE);
+            const std::uint32_t ran_before = MINI_OS_ATOMIC_LOAD(&ctx->holder_ran, MINI_OS_ACQUIRE);
+            MINI_OS_ATOMIC_STORE(&ctx->pre_spins, spins, MINI_OS_RELEASE);
+            MINI_OS_ATOMIC_STORE(&ctx->pre_holder_ran, ran_before, MINI_OS_RELEASE);
+
+            const mini_os_tick_t t0 = harness::now_tick();
+            const mini_os_err_t  err = mini_os_mutex_lock(&ctx->mtx, 50);
+            const mini_os_tick_t t1 = harness::now_tick();
+            if (err == MINI_OS_OK)
+                (void)mini_os_mutex_unlock(&ctx->mtx);
+
+            MINI_OS_ATOMIC_STORE(&ctx->lock_err, static_cast<std::uint32_t>(err), MINI_OS_RELEASE);
+            MINI_OS_ATOMIC_STORE(&ctx->lock_ticks, static_cast<std::uint32_t>(t1 - t0), MINI_OS_RELEASE);
+            MINI_OS_ATOMIC_STORE(&ctx->stop_hog, 1u, MINI_OS_RELEASE);
+            ctx->done.signal();
+        }
+
+        void run_pi_remote_preempt_check()
+        {
+            auto* ctx = static_cast<PiPreemptCtx*>(mini_os_calloc(1u, sizeof(PiPreemptCtx)));
+            SMP_CHECK("pi remote preempt alloc ctx", ctx != nullptr);
+            if (ctx == nullptr)
+                return;
+
+            MINI_OS_ATOMIC_STORE(&ctx->boosted_prio, 99u, MINI_OS_RELAXED);
+            MINI_OS_ATOMIC_STORE(&ctx->pre_holder_ran, 99u, MINI_OS_RELAXED);
+            MINI_OS_ATOMIC_STORE(&ctx->lock_err, 999u, MINI_OS_RELAXED);
+            MINI_OS_ATOMIC_STORE(&ctx->lock_ticks, 999u, MINI_OS_RELAXED);
+
+            const bool init_ok =
+                (mini_os_mutex_create_static(&ctx->mtx, "pi_pre") != nullptr) &&
+                (mini_os_semaphore_create_static("pi_ha", 1u, 0u, &ctx->hog_armed_sem) != nullptr) &&
+                (mini_os_semaphore_create_static("pi_hr", 1u, 0u, &ctx->holder_ready_sem) != nullptr) &&
+                (mini_os_semaphore_create_static("pi_hg", 1u, 0u, &ctx->hog_running_sem) != nullptr) &&
+                ctx->done.init(3u);
+            SMP_CHECK("pi remote preempt setup", init_ok);
+
+            mini_os_thread_t* t_hog = mini_os_thread_create_affinity_static(
+                "pi_hog", sizeof(s_pi_preempt_stacks[0]), 10u, pi_preempt_hog_worker, ctx,
+                s_pi_preempt_stacks[0], &s_pi_preempt_tcbs[0], (1u << 1));
+            if (t_hog != nullptr)
+                (void)mini_os_thread_set_joinable(t_hog);
+            (void)mini_os_semaphore_take(&ctx->hog_armed_sem, 5000);
+
+            mini_os_thread_t* t_holder = mini_os_thread_create_affinity_static(
+                "pi_hold", sizeof(s_pi_preempt_stacks[1]), 14u, pi_preempt_holder_worker, ctx,
+                s_pi_preempt_stacks[1], &s_pi_preempt_tcbs[1], (1u << 1));
+            mini_os_thread_t* t_boost = mini_os_thread_create_affinity_static(
+                "pi_bst", sizeof(s_pi_preempt_stacks[2]), 3u, pi_preempt_booster_worker, ctx,
+                s_pi_preempt_stacks[2], &s_pi_preempt_tcbs[2], (1u << 3));
+            if (t_holder != nullptr)
+                (void)mini_os_thread_set_joinable(t_holder);
+            if (t_boost != nullptr)
+                (void)mini_os_thread_set_joinable(t_boost);
+
+            const bool ok_done = ctx->done.wait_count(3u, 5000);
+            if (!ok_done)
+                MINI_OS_ATOMIC_STORE(&ctx->stop_hog, 1u, MINI_OS_RELEASE);
+
+            if (t_hog != nullptr)
+                (void)mini_os_thread_join(t_hog, nullptr, 5000);
+            if (t_holder != nullptr)
+                (void)mini_os_thread_join(t_holder, nullptr, 5000);
+            if (t_boost != nullptr)
+                (void)mini_os_thread_join(t_boost, nullptr, 5000);
+
+            SMP_CHECK("cross-core PI immediately preempts READY holder on remote core via IPI",
+                      ok_done &&
+                          MINI_OS_ATOMIC_LOAD(&ctx->pre_spins, MINI_OS_ACQUIRE) > 0u &&
+                          MINI_OS_ATOMIC_LOAD(&ctx->pre_holder_ran, MINI_OS_ACQUIRE) == 0u &&
+                          MINI_OS_ATOMIC_LOAD(&ctx->holder_ran, MINI_OS_ACQUIRE) == 1u &&
+                          MINI_OS_ATOMIC_LOAD(&ctx->boosted_prio, MINI_OS_ACQUIRE) == 3u &&
+                          MINI_OS_ATOMIC_LOAD(&ctx->lock_err, MINI_OS_ACQUIRE) == static_cast<std::uint32_t>(MINI_OS_OK) &&
+                          MINI_OS_ATOMIC_LOAD(&ctx->lock_ticks, MINI_OS_ACQUIRE) == 0u);
+
+            (void)mini_os_semaphore_delete_static(&ctx->hog_running_sem);
+            (void)mini_os_semaphore_delete_static(&ctx->holder_ready_sem);
+            (void)mini_os_semaphore_delete_static(&ctx->hog_armed_sem);
+            (void)mini_os_mutex_delete_static(&ctx->mtx);
+            ctx->done.~DoneBarrier();
+            (void)mini_os_free(ctx);
+        }
     }
 
     void case_thread_storm_locks()
@@ -334,5 +475,7 @@ namespace smp_test::cases
         (void)mini_os_semaphore_delete_static(&low_locked_m1);
         (void)mini_os_mutex_delete_static(&m2);
         (void)mini_os_mutex_delete_static(&m1);
+
+        run_pi_remote_preempt_check();
     }
 }

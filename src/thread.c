@@ -1237,16 +1237,57 @@ mini_os_err_t mini_os_thread_get_name(mini_os_thread_t* thread, char* name, mini
     return MINI_OS_OK;
 }
 
+#if MINI_OS_SMP
+typedef struct mini_os_remote_preempt
+{
+    mini_os_uint32_t core_id;
+    mini_os_bool_t   needed;
+} mini_os_remote_preempt_t;
+
+/* Must be captured after relinking under sched lock so core_id and local IRQ state match. */
+MINI_OS_STATIC_INLINE mini_os_remote_preempt_t mini_os_thread_remote_preempt_capture(const mini_os_thread_t* thread, mini_os_bool_t relink, mini_os_thread_state_t state)
+{
+    mini_os_remote_preempt_t info;
+
+    info.core_id = (mini_os_uint32_t)thread->core_id;
+    info.needed = (mini_os_bool_t)(relink != MINI_OS_FALSE && (state == MINI_OS_THREAD_STATE_READY || state == MINI_OS_THREAD_STATE_RUNNING) && info.core_id != mini_os_cpu_id());
+    return info;
+}
+
+/* Trigger remote IPI preemption once scheduler locks are released; never yields locally here. */
+MINI_OS_STATIC_INLINE void mini_os_thread_remote_preempt_flush(mini_os_remote_preempt_t info)
+{
+    if (info.needed != MINI_OS_FALSE)
+        mini_os_schedule_preempt_core(info.core_id);
+}
+#else
+typedef mini_os_uint8_t mini_os_remote_preempt_t;
+
+MINI_OS_STATIC_INLINE mini_os_remote_preempt_t mini_os_thread_remote_preempt_capture(const mini_os_thread_t* thread, mini_os_bool_t relink, mini_os_thread_state_t state)
+{
+    (void)thread;
+    (void)relink;
+    (void)state;
+    return 0u;
+}
+
+MINI_OS_STATIC_INLINE void mini_os_thread_remote_preempt_flush(mini_os_remote_preempt_t info)
+{
+    (void)info;
+}
+#endif /* MINI_OS_SMP */
+
 /* Re-link runnable thread when effective priority and/or inherited deadline changes
  * (transient SUSPENDED under IRQ lock because remove() preserves state and add() rejects
- * READY/RUNNING). Does not yield so mutex unlock can complete its handoff first. */
+ * READY/RUNNING). Yields only to remote cores so local mutex unlock can hand off first. */
 static mini_os_err_t mini_os_thread_sched_attrs_apply(mini_os_thread_t* thread, mini_os_bool_t set_prio, mini_os_uint8_t priority, mini_os_bool_t set_dl, mini_os_tick_t deadline)
 {
-    mini_os_thread_state_t state;
-    mini_os_bool_t         need_prio;
-    mini_os_bool_t         need_dl = MINI_OS_FALSE;
-    mini_os_bool_t         relink;
-    mini_os_irq_t          irq;
+    mini_os_thread_state_t   state;
+    mini_os_bool_t           need_prio;
+    mini_os_bool_t           need_dl = MINI_OS_FALSE;
+    mini_os_bool_t           relink;
+    mini_os_irq_t            irq;
+    mini_os_remote_preempt_t remote;
 
     if (!thread || (set_prio != MINI_OS_FALSE && priority >= MINI_OS_PRIORITY))
         return MINI_OS_ERR_INVAL;
@@ -1300,7 +1341,9 @@ static mini_os_err_t mini_os_thread_sched_attrs_apply(mini_os_thread_t* thread, 
             thread->dl_deadline_inherit = deadline;
 #endif
     }
+    remote = mini_os_thread_remote_preempt_capture(thread, relink, state);
     mini_os_sched_lock_exit_all(irq);
+    mini_os_thread_remote_preempt_flush(remote);
     return MINI_OS_OK;
 }
 
@@ -1558,12 +1601,13 @@ mini_os_thread_t* mini_os_deadline_thread_create_static(const char* name, mini_o
 #if MINI_OS_THREAD_EDF
 mini_os_err_t mini_os_thread_set_deadline(mini_os_thread_t* thread, mini_os_tick_t deadline)
 {
-    mini_os_thread_state_t state;
-    mini_os_irq_t          irq;
-    mini_os_bool_t         relink;
-    mini_os_tick_t         now = 0;
+    mini_os_thread_state_t   state;
+    mini_os_irq_t            irq;
+    mini_os_bool_t           relink;
+    mini_os_tick_t           now = 0;
 
-    mini_os_irq_t          sched_irq;
+    mini_os_irq_t            sched_irq;
+    mini_os_remote_preempt_t remote;
 
     if (thread == MINI_OS_NULL
 #if MINI_OS_THREAD_DEADLINE
@@ -1599,11 +1643,13 @@ mini_os_err_t mini_os_thread_set_deadline(mini_os_thread_t* thread, mini_os_tick
         if (state == MINI_OS_THREAD_STATE_RUNNING)
             thread->state = MINI_OS_THREAD_STATE_RUNNING;
     }
+    remote = mini_os_thread_remote_preempt_capture(thread, relink, state);
     mini_os_sched_lock_exit_all(sched_irq);
     mini_os_thread_lock_exit(irq);
 
     /* Propagate updated own deadline across held/waited mutexes. */
     (void)mini_os_mutex_priority_recompute(thread);
+    mini_os_thread_remote_preempt_flush(remote);
     mini_os_thread_reschedule_if_preempted();
     return MINI_OS_OK;
 }
