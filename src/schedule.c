@@ -1992,8 +1992,14 @@ static void mini_os_tick_slice_decrement(void)
         current_thread->remain_tick--;
     if (current_thread->remain_tick == 0)
     {
+        mini_os_cpu_sched_t* cpu = mini_os_cpu_sched_current();
+        mini_os_list_t*      head = &cpu->ready_running_list[current_thread->priority];
+
         current_thread->remain_tick = current_thread->init_tick_num;
-        mini_os_yield_trigger();
+        /* Rotate only when a same-priority peer is linked; a lone thread keeps running without a PendSV. */
+        if (current_thread->priority < (mini_os_uint8_t)MINI_OS_PRIORITY && current_thread->list_node.next != &current_thread->list_node &&
+            (current_thread->list_node.next != head || current_thread->list_node.prev != head))
+            mini_os_yield_trigger();
     }
 }
 #endif
