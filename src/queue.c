@@ -32,6 +32,7 @@ static mini_os_err_t mini_os_queue_init(mini_os_queue_t* queue, const char* name
     queue->write_idx = 0;
     queue->read_idx = 0;
     mini_os_obj_init(&queue->obj, heap_owned);
+    mini_os_obj_set_magic(&queue->obj, MINI_OS_OBJ_MAGIC_QUEUE);
     queue->msg_base = msg_base;
     mini_os_list_init(&queue->send_list);
     mini_os_list_init(&queue->receive_list);

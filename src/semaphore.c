@@ -40,6 +40,7 @@ static mini_os_err_t mini_os_semaphore_init(mini_os_semaphore_t* semaphore, mini
     semaphore->max_count = max_count;
     semaphore->count = count;
     mini_os_obj_init(&semaphore->obj, heap_owned);
+    mini_os_obj_set_magic(&semaphore->obj, MINI_OS_OBJ_MAGIC_SEM);
     mini_os_list_init(&semaphore->wait_list);
 
 #if MINI_OS_FIND_BY_NAME

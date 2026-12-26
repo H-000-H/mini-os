@@ -162,6 +162,7 @@ static mini_os_err_t mini_os_mbox_init(mini_os_mbox_t* mbox, const char* name, m
     mbox->target_uid = 0u;
     MINI_OS_MEMSET(mbox->digest, 0, sizeof(mbox->digest));
     mini_os_obj_init(&mbox->obj, heap_owned);
+    mini_os_obj_set_magic(&mbox->obj, MINI_OS_OBJ_MAGIC_MBOX);
     mbox->state = (mini_os_uint8_t)MINI_OS_MBOX_STATE_FREE;
     mbox->verify_mode = (mini_os_uint8_t)verify_mode;
     mbox->digest_valid = MINI_OS_FALSE;
@@ -211,6 +212,10 @@ mini_os_mbox_t* mini_os_mbox_create_static(const char* name, mini_os_size_t buf_
 {
     if (buf_size == 0u || mbox_buffer == MINI_OS_NULL || data_buffer == MINI_OS_NULL || buffer_size < buf_size)
         return MINI_OS_NULL;
+#if MINI_OS_MPU
+    if (buffer_size < mini_os_mpu_align_size(buf_size))
+        return MINI_OS_NULL;
+#endif
     if (verify_mode != MINI_OS_VERIFY_NONE && verify_mode != MINI_OS_VERIFY_ENABLE)
         return MINI_OS_NULL;
 

@@ -29,10 +29,21 @@ void mini_os_permission_detach_internal(struct mini_os_obj* obj);
 #define MINI_OS_OBJ_FLAG_KILL 0x04u       /**< destroy wakes parked waiters instead of failing */
 #define MINI_OS_OBJ_FLAG_TIMEOUT 0x08u    /**< killed waiters report TIMEOUT instead of DEAD */
 
+#define MINI_OS_OBJ_MAGIC_SEM 0x4D53454Du   /**< 'MSEM' */
+#define MINI_OS_OBJ_MAGIC_MUTEX 0x4D4D5458u /**< 'MMTX' */
+#define MINI_OS_OBJ_MAGIC_QUEUE 0x4D515545u /**< 'MQUE' */
+#define MINI_OS_OBJ_MAGIC_EVENT 0x4D455654u /**< 'MEVT' */
+#define MINI_OS_OBJ_MAGIC_TOPIC 0x4D544F50u /**< 'MTOP' */
+#define MINI_OS_OBJ_MAGIC_MBOX 0x4D4D4258u  /**< 'MMBX' */
+#define MINI_OS_OBJ_MAGIC_TIMER 0x4D544D52u /**< 'MTMR' */
+
 typedef struct mini_os_obj
 {
     mini_os_uint8_t obj_ref;   /**< 1 (creator) + in-flight API calls */
     mini_os_uint8_t obj_flags; /**< MINI_OS_OBJ_FLAG_* bitmask */
+#if MINI_OS_MPU
+    mini_os_uint32_t obj_magic; /**< Per-type handle magic verified in syscall gate */
+#endif
 #if MINI_OS_PERMISSION
     struct mini_os_permission* permission; /**< Optional whitelist permission descriptor (NULL = unrestricted) */
 #endif
@@ -56,8 +67,21 @@ MINI_OS_STATIC_INLINE void mini_os_obj_init(mini_os_obj_t* obj, mini_os_bool_t h
 {
     obj->obj_ref = 1u;
     obj->obj_flags = (heap_owned != MINI_OS_FALSE) ? (mini_os_uint8_t)MINI_OS_OBJ_FLAG_HEAP_OWNED : (mini_os_uint8_t)0u;
+#if MINI_OS_MPU
+    obj->obj_magic = 0u;
+#endif
 #if MINI_OS_PERMISSION
     obj->permission = MINI_OS_NULL;
+#endif
+}
+
+MINI_OS_STATIC_INLINE void mini_os_obj_set_magic(mini_os_obj_t* obj, mini_os_uint32_t magic)
+{
+#if MINI_OS_MPU
+    obj->obj_magic = magic;
+#else
+    (void)obj;
+    (void)magic;
 #endif
 }
 

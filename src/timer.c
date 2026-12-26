@@ -22,14 +22,13 @@
 extern mini_os_uint32_t g_global_tick;
 
 /* Dedicated timer wheel, separate from the scheduler thread wheel. */
-static mini_os_list_t   s_timer_wheel[MINI_OS_TICK_WHEEL];
-static mini_os_uint32_t s_timer_slot = 0u;
+static mini_os_list_t s_timer_wheel[MINI_OS_TICK_WHEEL];
 
 #if MINI_OS_TICK_WHEEL_OPT
 MINI_OS_ASSERT(MINI_OS_TICK_WHEEL == 31u, "MINI_OS_TICK_WHEEL_OPT requires 31-slot Mersenne prime wheel");
 
 static mini_os_uint32_t s_timer_slot_min[MINI_OS_TICK_WHEEL];
-static mini_os_uint8_t  s_timer_slot_load[MINI_OS_TICK_WHEEL];
+static mini_os_uint16_t s_timer_slot_load[MINI_OS_TICK_WHEEL];
 static mini_os_uint32_t s_timer_slot_bitmap = 0u;
 static mini_os_uint32_t s_timer_nearest_expire = 0u;
 static mini_os_bool_t   s_timer_nearest_valid = MINI_OS_FALSE;
@@ -44,6 +43,7 @@ static mini_os_semaphore_t s_timer_sem;
 static mini_os_thread_t  s_timer_tcb;
 static mini_os_uint32_t  s_timer_stack[MINI_OS_TIMER_THREAD_STACK_SIZE / 4u] MINI_OS_ALIGN(8);
 static mini_os_thread_t* s_timer_thread = MINI_OS_NULL;
+static mini_os_bool_t    s_timer_thread_creating = MINI_OS_FALSE;
 
 #if MINI_OS_FIND_BY_NAME
 static mini_os_list_t s_mini_os_timer_list;
@@ -62,7 +62,6 @@ MINI_OS_CONSTRUCTOR(MINI_OS_TIMER_DESTRUCTOR) void mini_os_g_timer_init(void)
         s_timer_slot_load[i] = 0u;
 #endif
     }
-    s_timer_slot = 0u;
 #if MINI_OS_TICK_WHEEL_OPT
     s_timer_slot_bitmap = 0u;
     s_timer_nearest_expire = 0u;
@@ -106,7 +105,7 @@ static mini_os_tick_t timer_scatter_delay(mini_os_tick_t base_delay, mini_os_uin
  * inserting in ascending expire_tick order with O(1) head/tail fast paths. Caller holds IRQ lock. */
 static void timer_wheel_insert_delay(mini_os_timer_t* timer, mini_os_uint32_t delay_ticks)
 {
-    mini_os_uint32_t now = g_global_tick;
+    mini_os_uint32_t now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
     mini_os_uint32_t slot;
     mini_os_uint32_t expire;
     mini_os_list_t*  head;
@@ -114,29 +113,31 @@ static void timer_wheel_insert_delay(mini_os_timer_t* timer, mini_os_uint32_t de
     if (delay_ticks == 0u)
         delay_ticks = 1u;
 
-    slot = mini_os_wheel_mod31(s_timer_slot + delay_ticks);
     expire = now + delay_ticks;
+    slot = mini_os_wheel_mod31(expire);
 
     /* Policy Branch 1 (DEFER): cap single-tick ISR latency by shifting +1..slack_tick slots when congested. */
     if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEFER) != 0u &&
-        s_timer_slot_load[slot] >= (mini_os_uint8_t)MINI_OS_TIMER_DEFER_THRESHOLD)
+        s_timer_slot_load[slot] >= (mini_os_uint16_t)MINI_OS_TIMER_DEFER_THRESHOLD)
     {
         mini_os_uint32_t max_shift = (timer->slack_tick > 0u) ? (mini_os_uint32_t)timer->slack_tick : 1u;
         mini_os_uint32_t best_slot = slot;
         mini_os_uint32_t best_shift = 0u;
-        mini_os_uint8_t  best_load = s_timer_slot_load[slot];
-        mini_os_uint32_t probe = slot;
+        mini_os_uint16_t best_load = s_timer_slot_load[slot];
         mini_os_uint32_t sh;
 
+        if (max_shift >= (mini_os_uint32_t)MINI_OS_TICK_WHEEL)
+            max_shift = (mini_os_uint32_t)MINI_OS_TICK_WHEEL - 1u;
         for (sh = 1u; sh <= max_shift; sh++)
         {
-            probe = (probe + 1u == (mini_os_uint32_t)MINI_OS_TICK_WHEEL) ? 0u : (probe + 1u);
+            mini_os_uint32_t probe = mini_os_wheel_mod31(expire + sh);
+
             if (s_timer_slot_load[probe] < best_load)
             {
                 best_load = s_timer_slot_load[probe];
                 best_slot = probe;
                 best_shift = sh;
-                if (best_load < (mini_os_uint8_t)MINI_OS_TIMER_DEFER_THRESHOLD)
+                if (best_load < (mini_os_uint16_t)MINI_OS_TIMER_DEFER_THRESHOLD)
                     break;
             }
         }
@@ -148,33 +149,56 @@ static void timer_wheel_insert_delay(mini_os_timer_t* timer, mini_os_uint32_t de
              timer->slack_tick > 0u && s_timer_slot_bitmap != 0u)
     {
         mini_os_uint32_t slack = (mini_os_uint32_t)timer->slack_tick;
-        mini_os_uint32_t max_expire = expire + slack;
-        mini_os_uint32_t rot = timer_bitmap31_rotate(s_timer_slot_bitmap, slot);
-        mini_os_uint32_t width = (slack < 30u) ? (slack + 1u) : 31u;
-        mini_os_uint32_t mask = (width >= 31u) ? 0x7FFFFFFFu : ((1u << width) - 1u);
-        mini_os_uint32_t cand = rot & mask;
+        mini_os_uint32_t cand;
+        mini_os_bool_t   wraps_u32 = (slack > (MINI_OS_UINT32_MAX - expire)) ? MINI_OS_TRUE : MINI_OS_FALSE;
         mini_os_uint32_t best_exp = 0u;
         mini_os_bool_t   found = MINI_OS_FALSE;
 
+        if (wraps_u32 != MINI_OS_FALSE || slack >= (mini_os_uint32_t)(MINI_OS_TICK_WHEEL - 1u))
+        {
+            /* Across 0xFFFFFFFF -> 0 or full-wheel windows, scan all occupied prime slots via CTZ. */
+            cand = s_timer_slot_bitmap;
+        }
+        else
+        {
+            mini_os_uint32_t rot = timer_bitmap31_rotate(s_timer_slot_bitmap, slot);
+            mini_os_uint32_t mask = (1u << (slack + 1u)) - 1u;
+
+            cand = rot & mask;
+        }
+
         while (cand != 0u)
         {
-            mini_os_uint32_t off = (mini_os_uint32_t)MINI_OS_CTZ(cand);
-            mini_os_uint32_t cslot = slot + off;
+            mini_os_uint32_t cslot;
             mini_os_list_t*  chead;
             mini_os_list_t*  n;
 
+            if (wraps_u32 != MINI_OS_FALSE || slack >= (mini_os_uint32_t)(MINI_OS_TICK_WHEEL - 1u))
+            {
+                cslot = (mini_os_uint32_t)MINI_OS_CTZ(cand);
+            }
+            else
+            {
+                cslot = slot + (mini_os_uint32_t)MINI_OS_CTZ(cand);
+                if (cslot >= (mini_os_uint32_t)MINI_OS_TICK_WHEEL)
+                    cslot -= (mini_os_uint32_t)MINI_OS_TICK_WHEEL;
+            }
             cand &= (cand - 1u);
-            if (cslot >= (mini_os_uint32_t)MINI_OS_TICK_WHEEL)
-                cslot -= (mini_os_uint32_t)MINI_OS_TICK_WHEEL;
 
             chead = &s_timer_wheel[cslot];
             for (n = chead->next; n != chead; n = n->next)
             {
                 mini_os_timer_t* cur = mini_os_container_of(n, mini_os_timer_t, list_node);
+                mini_os_uint32_t delta_from_exp = (mini_os_uint32_t)(cur->expire_tick - expire);
 
-                if ((mini_os_int32_t)(cur->expire_tick - max_expire) > 0)
-                    break;
-                if ((mini_os_int32_t)(cur->expire_tick - expire) >= 0)
+                if ((mini_os_int32_t)delta_from_exp > (mini_os_int32_t)slack)
+                {
+                    /* Note delta_from_exp wraps large when cur->expire_tick < expire; handle past vs future cleanly. */
+                    if ((mini_os_int32_t)delta_from_exp >= 0)
+                        break;
+                    continue;
+                }
+                if (delta_from_exp <= slack)
                 {
                     if (found == MINI_OS_FALSE || (mini_os_int32_t)(cur->expire_tick - best_exp) < 0)
                     {
@@ -245,7 +269,7 @@ static void timer_wheel_insert_delay(mini_os_timer_t* timer, mini_os_uint32_t de
         }
     }
 
-    if (s_timer_slot_load[slot] < MINI_OS_UINT8_MAX)
+    if (s_timer_slot_load[slot] < MINI_OS_UINT16_MAX)
         s_timer_slot_load[slot]++;
 
     if (s_timer_nearest_valid == MINI_OS_FALSE)
@@ -301,17 +325,17 @@ static void timer_unlink(mini_os_timer_t* timer)
     timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
 }
 #else
-/* Arm timer into the wheel. When slot == s_timer_slot (period is a multiple of wheel size),
- * insert at head with round - 1 so an active mini_os_timer_tick() scan neither counts this
- * pass nor revisits a newly appended tail node. Caller holds IRQ lock. */
+/* Arm timer into the wheel derived from g_global_tick. Caller holds timer lock. */
 static void timer_wheel_insert(mini_os_timer_t* timer)
 {
+    mini_os_uint32_t now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
     mini_os_uint32_t ticks = (mini_os_uint32_t)timer->trigger_tick;
-    mini_os_uint32_t slot = (s_timer_slot + ticks) & MINI_OS_TICK_WHEEL_MASK;
+    mini_os_uint32_t cur_slot = now & MINI_OS_TICK_WHEEL_MASK;
+    mini_os_uint32_t slot = (now + ticks) & MINI_OS_TICK_WHEEL_MASK;
     mini_os_uint32_t shift = (mini_os_uint32_t)MINI_OS_CTZ(MINI_OS_TICK_WHEEL);
 
     timer->flag |= (mini_os_uint8_t)MINI_OS_TIMER_FLAG_ACTIVE;
-    if (slot == s_timer_slot)
+    if (slot == cur_slot)
     {
         timer->round = (ticks >> shift) - 1u;
         (void)mini_os_list_head(&timer->list_node, &s_timer_wheel[slot]);
@@ -374,6 +398,7 @@ static mini_os_err_t timer_init(mini_os_timer_t* timer, const char* name, mini_o
     timer->round = 0;
 #endif
     mini_os_obj_init(&timer->obj, heap_owned);
+    mini_os_obj_set_magic(&timer->obj, MINI_OS_OBJ_MAGIC_TIMER);
     mini_os_list_init(&timer->list_node);
 #if MINI_OS_FIND_BY_NAME
     {
@@ -495,45 +520,19 @@ mini_os_timer_t* mini_os_timer_create_coalesce_static(const char* name, mini_os_
 }
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 
-/* Drain s_soft_pending in thread context. Re-arm/deactivate under IRQ lock BEFORE running
- * the callback (unlocked), since the callback may block, stop, or delete the timer. */
-static void timer_run_soft_callbacks(void)
+static void timer_destroy_finalize(mini_os_timer_t* timer)
 {
-    mini_os_timer_t* timer;
-    mini_os_list_t*  node;
-    mini_os_irq_t    irq;
+#if MINI_OS_FIND_BY_NAME
+    mini_os_irq_t reg_irq = mini_os_registry_lock_enter();
 
-    for (;;)
-    {
-        mini_os_timer_callback cb;
-        void*                  arg;
-
-        irq = mini_os_timer_lock_enter();
-        if (mini_os_list_is_empty(&s_soft_pending))
-        {
-            mini_os_timer_lock_exit(irq);
-            break;
-        }
-        node = s_soft_pending.next;
-        timer = mini_os_container_of(node, mini_os_timer_t, list_node);
-        mini_os_list_remove(node);
-        if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
-            timer_wheel_insert(timer);
-        else
-            timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
-        cb = timer->callback;
-        arg = timer->arg;
-        mini_os_timer_lock_exit(irq);
-
-        if (cb != MINI_OS_NULL)
-            cb(arg);
-    }
+    mini_os_list_remove(&timer->list_name_node);
+    mini_os_registry_lock_exit(reg_irq);
+#endif
+    (void)mini_os_obj_request_destroy(&timer->obj, timer, sizeof(mini_os_timer_t));
 }
 
-/* Dispatch collected HARD callbacks and signal timer service thread if SOFT timers expired.
- * Runs timer_lock around each list pop/re-arm and drops timer_lock before invoking cb or
- * giving s_timer_sem (which acquires Level 3 wait_lock). */
-static void timer_dispatch_collected(mini_os_list_t* expired_hard, mini_os_bool_t wake)
+/* Pop from queue under timer_lock, re-arm/deactivate, and dispatch unlocked with DISPATCH guard. */
+static void timer_pop_and_dispatch(mini_os_list_t* queue)
 {
     for (;;)
     {
@@ -542,26 +541,57 @@ static void timer_dispatch_collected(mini_os_list_t* expired_hard, mini_os_bool_
         mini_os_timer_t*       timer;
         mini_os_timer_callback cb;
         void*                  arg;
+        mini_os_bool_t         reclaim = MINI_OS_FALSE;
 
-        if (mini_os_list_is_empty(expired_hard) != MINI_OS_FALSE)
+        if (mini_os_list_is_empty(queue) != MINI_OS_FALSE)
         {
             mini_os_timer_lock_exit(irq);
             break;
         }
-        node = expired_hard->next;
+        node = queue->next;
         timer = mini_os_container_of(node, mini_os_timer_t, list_node);
         mini_os_list_remove(node);
-        if ((timer->flag & MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
+        if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
+        {
+            timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
+            reclaim = ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DISPATCH) == 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+            mini_os_timer_lock_exit(irq);
+            if (reclaim != MINI_OS_FALSE)
+                timer_destroy_finalize(timer);
+            continue;
+        }
+        if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_PERIODIC) != 0u)
             timer_wheel_insert(timer);
         else
             timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_ACTIVE;
+        timer->flag |= (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DISPATCH;
         cb = timer->callback;
         arg = timer->arg;
         mini_os_timer_lock_exit(irq);
 
         if (cb != MINI_OS_NULL)
             cb(arg);
+
+        irq = mini_os_timer_lock_enter();
+        timer->flag &= (mini_os_uint8_t)~MINI_OS_TIMER_FLAG_DISPATCH;
+        if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
+        {
+            timer_unlink(timer);
+            reclaim = MINI_OS_TRUE;
+        }
+        mini_os_timer_lock_exit(irq);
+        if (reclaim != MINI_OS_FALSE)
+            timer_destroy_finalize(timer);
     }
+}
+
+/* Drain s_soft_pending in thread context. */
+static void timer_run_soft_callbacks(void) { timer_pop_and_dispatch(&s_soft_pending); }
+
+/* Dispatch collected HARD callbacks and signal timer service thread if SOFT timers expired. */
+static void timer_dispatch_collected(mini_os_list_t* expired_hard, mini_os_bool_t wake)
+{
+    timer_pop_and_dispatch(expired_hard);
 
     if (wake != MINI_OS_FALSE)
     {
@@ -581,37 +611,71 @@ static void mini_os_timer_thread_entry(void* param)
     }
 }
 
-/* Lazily spawn static service thread on first SOFT start (scheduler ready list is not
- * initialized yet when pre-main constructors run). */
-static void timer_thread_ensure(void)
+/* Lazily spawn static service thread on first SOFT start in thread context. */
+static mini_os_err_t timer_thread_ensure(void)
 {
-    mini_os_irq_t irq = mini_os_timer_lock_enter();
-
-    if (s_timer_thread != MINI_OS_NULL)
+    for (;;)
     {
+        mini_os_irq_t irq = mini_os_timer_lock_enter();
+
+        if (s_timer_thread != MINI_OS_NULL)
+        {
+            mini_os_timer_lock_exit(irq);
+            return MINI_OS_OK;
+        }
+        if (mini_os_port_in_isr() != MINI_OS_FALSE)
+        {
+            mini_os_timer_lock_exit(irq);
+            return MINI_OS_ERR_ISR;
+        }
+        if (s_timer_thread_creating != MINI_OS_FALSE)
+        {
+            mini_os_timer_lock_exit(irq);
+            (void)mini_os_schedule_yield();
+            continue;
+        }
+        s_timer_thread_creating = MINI_OS_TRUE;
         mini_os_timer_lock_exit(irq);
-        return;
+        break;
     }
-    s_timer_thread = &s_timer_tcb;
-    mini_os_timer_lock_exit(irq);
 
     if (mini_os_thread_create_static(MINI_OS_TIMER_THREAD_NAME, MINI_OS_TIMER_THREAD_STACK_SIZE, MINI_OS_TIMER_THREAD_PRIORITY, mini_os_timer_thread_entry, MINI_OS_NULL, s_timer_stack, &s_timer_tcb) == MINI_OS_NULL)
     {
-        irq = mini_os_timer_lock_enter();
-        s_timer_thread = MINI_OS_NULL;
+        mini_os_irq_t irq = mini_os_timer_lock_enter();
+
+        s_timer_thread_creating = MINI_OS_FALSE;
+        mini_os_timer_lock_exit(irq);
+        return MINI_OS_ERR_NOMEM;
+    }
+    {
+        mini_os_irq_t irq = mini_os_timer_lock_enter();
+
+        s_timer_thread = &s_timer_tcb;
+        s_timer_thread_creating = MINI_OS_FALSE;
         mini_os_timer_lock_exit(irq);
     }
+    return MINI_OS_OK;
 }
 
 mini_os_err_t mini_os_timer_start(mini_os_timer_t* timer)
 {
     mini_os_irq_t irq;
+    mini_os_err_t err;
 
     if (timer == MINI_OS_NULL || timer->trigger_tick <= 0)
         return MINI_OS_ERR_INVAL;
-    if ((timer->flag & MINI_OS_TIMER_FLAG_SOFT) != 0u)
-        timer_thread_ensure();
+    if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_SOFT) != 0u)
+    {
+        err = timer_thread_ensure();
+        if (err != MINI_OS_OK)
+            return err;
+    }
     irq = mini_os_timer_lock_enter();
+    if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
+    {
+        mini_os_timer_lock_exit(irq);
+        return MINI_OS_ERR_INVAL;
+    }
     timer_unlink(timer);
 #if MINI_OS_TICK_WHEEL_OPT
     timer_wheel_insert_delay(timer, (mini_os_uint32_t)timer->init_tick);
@@ -629,16 +693,22 @@ mini_os_err_t mini_os_timer_stop(mini_os_timer_t* timer)
     if (timer == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
     irq = mini_os_timer_lock_enter();
+    if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
+    {
+        mini_os_timer_lock_exit(irq);
+        return MINI_OS_ERR_INVAL;
+    }
     timer_unlink(timer);
     mini_os_timer_lock_exit(irq);
     return MINI_OS_OK;
 }
 
-/* Unlink timer and reclaim heap or static descriptor immediately. */
+/* Unlink timer and reclaim heap or static descriptor safely once no dispatch holds it. */
 static mini_os_err_t mini_os_timer_delete_common(mini_os_timer_t* timer, mini_os_bool_t is_static)
 {
-    mini_os_irq_t irq;
-    mini_os_err_t err;
+    mini_os_bool_t defer = MINI_OS_FALSE;
+    mini_os_irq_t  irq;
+    mini_os_err_t  err;
 
     if (timer == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
@@ -647,17 +717,18 @@ static mini_os_err_t mini_os_timer_delete_common(mini_os_timer_t* timer, mini_os
         return err;
 
     irq = mini_os_timer_lock_enter();
-    timer_unlink(timer);
-    mini_os_timer_lock_exit(irq);
-#if MINI_OS_FIND_BY_NAME
+    if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
     {
-        mini_os_irq_t reg_irq = mini_os_registry_lock_enter();
-
-        mini_os_list_remove(&timer->list_name_node);
-        mini_os_registry_lock_exit(reg_irq);
+        mini_os_timer_lock_exit(irq);
+        return MINI_OS_ERR_INVAL;
     }
-#endif
-    (void)mini_os_obj_request_destroy(&timer->obj, timer, sizeof(mini_os_timer_t));
+    timer_unlink(timer);
+    timer->flag |= (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD;
+    defer = ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DISPATCH) != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    mini_os_timer_lock_exit(irq);
+
+    if (defer == MINI_OS_FALSE)
+        timer_destroy_finalize(timer);
     return MINI_OS_OK;
 }
 
@@ -673,6 +744,11 @@ mini_os_err_t mini_os_timer_set_trigger_tick(mini_os_timer_t* timer, mini_os_tic
     if (timer == MINI_OS_NULL || trigger_tick <= 0)
         return MINI_OS_ERR_INVAL;
     irq = mini_os_timer_lock_enter();
+    if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
+    {
+        mini_os_timer_lock_exit(irq);
+        return MINI_OS_ERR_INVAL;
+    }
     was_active = (mini_os_bool_t)((timer->flag & MINI_OS_TIMER_FLAG_ACTIVE) != 0u);
     timer_unlink(timer);
     timer->trigger_tick = trigger_tick;
@@ -692,6 +768,11 @@ mini_os_err_t mini_os_timer_set_callback(mini_os_timer_t* timer, mini_os_timer_c
     if (timer == MINI_OS_NULL || cb == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
     irq = mini_os_timer_lock_enter();
+    if ((timer->flag & (mini_os_uint8_t)MINI_OS_TIMER_FLAG_DEAD) != 0u)
+    {
+        mini_os_timer_lock_exit(irq);
+        return MINI_OS_ERR_INVAL;
+    }
     timer->callback = cb;
     timer->arg = arg;
     mini_os_timer_lock_exit(irq);
@@ -754,22 +835,75 @@ static void timer_collect_due_slot(mini_os_uint32_t slot, mini_os_uint32_t now, 
     }
 }
 
+static void timer_refresh_nearest_locked(void)
+{
+    mini_os_uint32_t bm = s_timer_slot_bitmap;
+    mini_os_uint32_t best = 0u;
+    mini_os_bool_t   first = MINI_OS_TRUE;
+
+    if (bm == 0u)
+    {
+        s_timer_nearest_valid = MINI_OS_FALSE;
+        s_timer_nearest_dirty = MINI_OS_FALSE;
+        return;
+    }
+    while (bm != 0u)
+    {
+        mini_os_uint32_t s = (mini_os_uint32_t)MINI_OS_CTZ(bm);
+        mini_os_uint32_t smin = s_timer_slot_min[s];
+
+        bm &= (bm - 1u);
+        if (first != MINI_OS_FALSE || (mini_os_int32_t)(smin - best) < 0)
+        {
+            best = smin;
+            first = MINI_OS_FALSE;
+        }
+    }
+    s_timer_nearest_expire = best;
+    s_timer_nearest_valid = MINI_OS_TRUE;
+    s_timer_nearest_dirty = MINI_OS_FALSE;
+}
+
+static void timer_collect_due_all_locked(mini_os_uint32_t now, mini_os_list_t* expired_hard, mini_os_bool_t* wake)
+{
+    mini_os_uint32_t bm;
+
+    if (s_timer_slot_bitmap == 0u)
+        return;
+    if (s_timer_nearest_valid != MINI_OS_FALSE && s_timer_nearest_dirty == MINI_OS_FALSE &&
+        (mini_os_int32_t)(s_timer_nearest_expire - now) > 0)
+        return;
+
+    bm = s_timer_slot_bitmap;
+    while (bm != 0u)
+    {
+        mini_os_uint32_t s = (mini_os_uint32_t)MINI_OS_CTZ(bm);
+
+        bm &= (bm - 1u);
+        if ((mini_os_int32_t)(s_timer_slot_min[s] - now) <= 0)
+            timer_collect_due_slot(s, now, expired_hard, wake);
+    }
+    if (s_timer_slot_bitmap != 0u && (s_timer_nearest_valid == MINI_OS_FALSE || s_timer_nearest_dirty != MINI_OS_FALSE))
+        timer_refresh_nearest_locked();
+}
+
 void mini_os_timer_tick(void)
 {
     mini_os_list_t   expired_hard;
     mini_os_bool_t   wake = MINI_OS_FALSE;
-    mini_os_uint32_t now = g_global_tick;
+    mini_os_uint32_t now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
     mini_os_irq_t    irq = mini_os_timer_lock_enter();
 
-    s_timer_slot = (s_timer_slot + 1u == (mini_os_uint32_t)MINI_OS_TICK_WHEEL) ? 0u : (s_timer_slot + 1u);
-    if ((s_timer_slot_bitmap & (1u << s_timer_slot)) == 0u || (mini_os_int32_t)(s_timer_slot_min[s_timer_slot] - now) > 0)
+    if (s_timer_slot_bitmap == 0u ||
+        (s_timer_nearest_valid != MINI_OS_FALSE && s_timer_nearest_dirty == MINI_OS_FALSE &&
+         (mini_os_int32_t)(s_timer_nearest_expire - now) > 0))
     {
         mini_os_timer_lock_exit(irq);
         return;
     }
 
     mini_os_list_init(&expired_hard);
-    timer_collect_due_slot(s_timer_slot, now, &expired_hard, &wake);
+    timer_collect_due_all_locked(now, &expired_hard, &wake);
     mini_os_timer_lock_exit(irq);
     timer_dispatch_collected(&expired_hard, wake);
 }
@@ -777,7 +911,7 @@ void mini_os_timer_tick(void)
 mini_os_uint32_t mini_os_timer_next_expire_delta(void)
 {
     mini_os_irq_t    irq = mini_os_timer_lock_enter();
-    mini_os_uint32_t now = g_global_tick;
+    mini_os_uint32_t now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
     mini_os_uint32_t delta;
 
     if (s_timer_slot_bitmap == 0u)
@@ -787,27 +921,7 @@ mini_os_uint32_t mini_os_timer_next_expire_delta(void)
     }
 
     if (s_timer_nearest_valid == MINI_OS_FALSE || s_timer_nearest_dirty != MINI_OS_FALSE)
-    {
-        mini_os_uint32_t bm = s_timer_slot_bitmap;
-        mini_os_uint32_t best = 0u;
-        mini_os_bool_t   first = MINI_OS_TRUE;
-
-        while (bm != 0u)
-        {
-            mini_os_uint32_t s = (mini_os_uint32_t)MINI_OS_CTZ(bm);
-            mini_os_uint32_t smin = s_timer_slot_min[s];
-
-            bm &= (bm - 1u);
-            if (first != MINI_OS_FALSE || (mini_os_int32_t)(smin - best) < 0)
-            {
-                best = smin;
-                first = MINI_OS_FALSE;
-            }
-        }
-        s_timer_nearest_expire = best;
-        s_timer_nearest_valid = MINI_OS_TRUE;
-        s_timer_nearest_dirty = MINI_OS_FALSE;
-    }
+        timer_refresh_nearest_locked();
 
     delta = ((mini_os_int32_t)(s_timer_nearest_expire - now) <= 0) ? 0u : (s_timer_nearest_expire - now);
     mini_os_timer_lock_exit(irq);
@@ -818,7 +932,6 @@ void mini_os_timer_tick_advance(mini_os_uint32_t elapsed_ticks)
 {
     mini_os_list_t   expired_hard;
     mini_os_bool_t   wake = MINI_OS_FALSE;
-    mini_os_uint32_t bm;
     mini_os_uint32_t now;
     mini_os_irq_t    irq;
 
@@ -826,24 +939,15 @@ void mini_os_timer_tick_advance(mini_os_uint32_t elapsed_ticks)
         return;
 
     irq = mini_os_timer_lock_enter();
-    s_timer_slot = mini_os_wheel_mod31(s_timer_slot + elapsed_ticks);
     if (s_timer_slot_bitmap == 0u)
     {
         mini_os_timer_lock_exit(irq);
         return;
     }
 
-    now = g_global_tick;
+    now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
     mini_os_list_init(&expired_hard);
-    bm = s_timer_slot_bitmap;
-    while (bm != 0u)
-    {
-        mini_os_uint32_t s = (mini_os_uint32_t)MINI_OS_CTZ(bm);
-
-        bm &= (bm - 1u);
-        if ((mini_os_int32_t)(s_timer_slot_min[s] - now) <= 0)
-            timer_collect_due_slot(s, now, &expired_hard, &wake);
-    }
+    timer_collect_due_all_locked(now, &expired_hard, &wake);
     mini_os_timer_lock_exit(irq);
     timer_dispatch_collected(&expired_hard, wake);
 }
@@ -854,15 +958,15 @@ void mini_os_timer_tick(void)
     mini_os_list_t*  node;
     mini_os_list_t*  next;
     mini_os_timer_t* timer;
+    mini_os_uint32_t cur_slot = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE) & MINI_OS_TICK_WHEEL_MASK;
     mini_os_bool_t   wake = MINI_OS_FALSE;
     mini_os_irq_t    irq = mini_os_timer_lock_enter();
 
     mini_os_list_init(&expired_hard);
-    s_timer_slot = (s_timer_slot + 1) & MINI_OS_TICK_WHEEL_MASK;
 
     /* Phase 1: detach all due timers before running any user callback so callbacks
      * stopping, deleting, or re-arming sibling timers in this slot cannot corrupt traversal. */
-    for (node = s_timer_wheel[s_timer_slot].next; node != &s_timer_wheel[s_timer_slot]; node = next)
+    for (node = s_timer_wheel[cur_slot].next; node != &s_timer_wheel[cur_slot]; node = next)
     {
         next = node->next;
         timer = mini_os_container_of(node, mini_os_timer_t, list_node);

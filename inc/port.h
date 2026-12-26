@@ -92,7 +92,7 @@ void mini_os_port_msp_sentinel_register(mini_os_uint32_t core_id, volatile mini_
 #endif
 
 #if MINI_OS_MPU
-/** @brief Execute `svc #MINI_OS_SVC_RAISE_PRIVILEGE` from `.mini_os_syscalls` (implemented in port.S). */
+/** @brief Execute `svc #MINI_OS_SVC_RAISE_PRIVILEGE` outside the gate (always denied for unprivileged callers). */
 void mini_os_svc_raise_privilege(void);
 #endif
 

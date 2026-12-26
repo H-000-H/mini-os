@@ -34,7 +34,6 @@ struct mini_os_cpu_sched
     mini_os_list_t   ready_running_list[MINI_OS_PRIORITY]; /**< Per-priority ready/running queue heads (running thread stays linked) */
     mini_os_uint32_t runnable_count;                       /**< Number of non-idle READY/RUNNING threads on this core */
     mini_os_uint8_t  current_priority;                     /**< Active priority on this core */
-    mini_os_uint32_t current_slot;                         /**< Active time-wheel slot on this core */
     mini_os_list_t   wheel[MINI_OS_TICK_WHEEL];            /**< Per-core thread time wheel */
 #if MINI_OS_TICK_WHEEL_OPT
     mini_os_uint32_t wheel_min_expire[MINI_OS_TICK_WHEEL];
@@ -242,6 +241,14 @@ mini_os_err_t mini_os_sync_wait_park(mini_os_list_t* wait_list, mini_os_uint32_t
 /** @brief Extended sync_wait_park tracking optional auxiliary heap buffer and reporting whether caller still holds wait_obj reference. */
 mini_os_err_t mini_os_sync_wait_park_ex(mini_os_list_t* wait_list, mini_os_uint32_t wait_mask, mini_os_tick_t timeout_tick, mini_os_irq_t irq_level, mini_os_obj_t* wait_obj, void* wait_storage, void* wait_aux_free, mini_os_size_t wait_size,
                                         mini_os_bool_t* out_ref_held);
+
+/**
+ * @brief Insert a waiter into a mutex wait list ordered by DL deadline, priority, and EDF (FIFO on ties)
+ * @param[in,out] wait_list Target wait list
+ * @param[in,out] waiter    Waiter thread (wait_node must be unlinked)
+ * @note Caller must hold the target object's wait lock (Level 3).
+ */
+void mini_os_sync_wait_insert_ranked(mini_os_list_t* wait_list, mini_os_thread_t* waiter);
 
 /**
  * @brief Record an acquired sync-object reference on a TCB about to park

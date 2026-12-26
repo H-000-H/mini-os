@@ -47,22 +47,87 @@ static mini_os_err_t mini_os_permission_verify_owner_locked(const mini_os_permis
     return MINI_OS_ERR_PERM;
 }
 
-/* Check whether thread is currently parked on obj via its wait_refs stack. Caller holds IRQ lock. */
-static mini_os_bool_t mini_os_permission_evict_waiter_locked(const mini_os_obj_t* obj, mini_os_thread_t* thread)
+/* Safely wake @p target if still blocked on @p obj, honoring Level 1 -> Level 2 -> Level 3 -> Level 4
+ * and acquiring @p target->wait_lock rather than @p obj's wait-lock stripe (which differs for mutexes). */
+static mini_os_bool_t mini_os_permission_evict_waiter_safe(const mini_os_obj_t* obj, mini_os_thread_t* target)
 {
-    mini_os_uint8_t i;
+    mini_os_bool_t woken = MINI_OS_FALSE;
+    mini_os_irq_t  t_irq;
 
-    if (thread == MINI_OS_NULL || thread->state != MINI_OS_THREAD_STATE_BLOCKED)
+    if (obj == MINI_OS_NULL || target == MINI_OS_NULL)
         return MINI_OS_FALSE;
-    for (i = 0u; i < thread->wait_ref_depth; i++)
+
+    t_irq = mini_os_thread_lock_enter();
+    for (;;)
     {
-        if (thread->wait_refs[i].obj == obj)
+        mini_os_uint8_t     i;
+        mini_os_bool_t      has_ref = MINI_OS_FALSE;
+        mini_os_smp_lock_t* wlock;
+        mini_os_irq_t       m_irq;
+        mini_os_irq_t       w_irq;
+        mini_os_mutex_t*    waited = MINI_OS_NULL;
+
+        if (target->state != MINI_OS_THREAD_STATE_BLOCKED)
+            break;
+        for (i = 0u; i < target->wait_ref_depth; i++)
         {
-            mini_os_sync_wake_thread(thread, MINI_OS_SYNC_WAKE_TIMEOUT);
-            return MINI_OS_TRUE;
+            if (target->wait_refs[i].obj == obj)
+            {
+                has_ref = MINI_OS_TRUE;
+                break;
+            }
         }
+        if (has_ref == MINI_OS_FALSE)
+            break;
+
+        m_irq = mini_os_mutex_lock_enter();
+#if MINI_OS_SMP
+        wlock = (mini_os_smp_lock_t*)MINI_OS_ATOMIC_LOAD(&target->wait_lock, MINI_OS_ACQUIRE);
+        w_irq = (wlock != MINI_OS_NULL) ? mini_os_lock_enter(wlock) : mini_os_irq_save();
+        if (target->state != MINI_OS_THREAD_STATE_BLOCKED || target->wait_lock != wlock)
+        {
+            if (wlock != MINI_OS_NULL)
+                mini_os_lock_exit(wlock, w_irq);
+            else
+                mini_os_irq_restore(w_irq);
+            mini_os_mutex_lock_exit(m_irq);
+            continue;
+        }
+#else
+        wlock = MINI_OS_NULL;
+        w_irq = mini_os_irq_save();
+        (void)wlock;
+#endif
+        has_ref = MINI_OS_FALSE;
+        for (i = 0u; i < target->wait_ref_depth; i++)
+        {
+            if (target->wait_refs[i].obj == obj)
+            {
+                has_ref = MINI_OS_TRUE;
+                break;
+            }
+        }
+        if (has_ref != MINI_OS_FALSE && target->wait_list != MINI_OS_NULL)
+        {
+            waited = target->wait_mutex;
+            if (waited != MINI_OS_NULL && target->wait_list != &waited->semaphore.wait_list)
+                waited = MINI_OS_NULL;
+            mini_os_sync_wake_thread(target, MINI_OS_SYNC_WAKE_TIMEOUT);
+            target->wait_mutex = MINI_OS_NULL;
+            woken = MINI_OS_TRUE;
+        }
+        if (wlock != MINI_OS_NULL)
+            mini_os_lock_exit(wlock, w_irq);
+        else
+            mini_os_irq_restore(w_irq);
+
+        if (waited != MINI_OS_NULL && waited->owner != MINI_OS_NULL)
+            (void)mini_os_mutex_priority_recompute(waited->owner);
+        mini_os_mutex_lock_exit(m_irq);
+        break;
     }
-    return MINI_OS_FALSE;
+    mini_os_thread_lock_exit(t_irq);
+    return woken;
 }
 
 /* Reclaim or zero detached permission storage. Caller holds IRQ lock. */
@@ -362,6 +427,7 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
     mini_os_permission_t* perm;
     mini_os_bool_t        woken = MINI_OS_FALSE;
     mini_os_bool_t        found = MINI_OS_FALSE;
+    mini_os_uint32_t      target_uid;
     mini_os_uint8_t       i;
     mini_os_irq_t         irq;
     mini_os_err_t         err;
@@ -375,14 +441,14 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
     if (err != MINI_OS_OK)
         return err;
 
+    target_uid = thread->thread_uid;
     for (i = 0u; i < perm->used_entries; i++)
     {
         mini_os_permission_entry_t* entry = &perm->entries[i];
 
-        if (entry->thread == thread)
+        if (entry->thread == thread && entry->thread_uid == target_uid)
         {
             mini_os_port_mpu_revoke(perm->region_base, perm->region_size, thread);
-            woken = mini_os_permission_evict_waiter_locked(obj, thread);
             mini_os_permission_swap_remove_at_locked(perm, i);
             found = MINI_OS_TRUE;
             break;
@@ -392,6 +458,7 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
 
     if (found == MINI_OS_FALSE)
         return MINI_OS_ERR_NODEV;
+    woken = mini_os_permission_evict_waiter_safe(obj, thread);
     if (woken != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();
     return MINI_OS_OK;
@@ -399,33 +466,57 @@ mini_os_err_t mini_os_permission_remove(mini_os_obj_t* obj, mini_os_thread_t* th
 
 mini_os_err_t mini_os_permission_clear(mini_os_obj_t* obj)
 {
-    mini_os_permission_t* perm;
-    mini_os_bool_t        woken = MINI_OS_FALSE;
-    mini_os_uint8_t       i;
-    mini_os_irq_t         irq;
-    mini_os_err_t         err = mini_os_permission_admin_enter(obj, MINI_OS_TRUE, &perm, &irq);
-
-    if (err != MINI_OS_OK)
-        return err;
-
-    for (i = 0u; i < perm->used_entries; i++)
+    enum
     {
-        mini_os_permission_entry_t* entry = &perm->entries[i];
-        mini_os_thread_t*           target = entry->thread;
+        MINI_OS_PERM_EVICT_BATCH = 16u
+    };
+    mini_os_bool_t woken = MINI_OS_FALSE;
 
-        entry->thread = MINI_OS_NULL;
-        entry->thread_uid = 0u;
-        entry->cursor = 0u;
-        entry->perm = 0u;
-        if (target != MINI_OS_NULL)
+    if (mini_os_port_in_isr() != MINI_OS_FALSE)
+        return MINI_OS_ERR_ISR;
+    if (obj == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+
+    for (;;)
+    {
+        mini_os_thread_t*     targets[MINI_OS_PERM_EVICT_BATCH];
+        mini_os_permission_t* perm;
+        mini_os_uint8_t       count = 0u;
+        mini_os_bool_t        more;
+        mini_os_irq_t         irq;
+        mini_os_err_t         err = mini_os_permission_admin_enter(obj, MINI_OS_TRUE, &perm, &irq);
+        mini_os_uint8_t       k;
+
+        if (err != MINI_OS_OK)
+            return err;
+        while (perm->used_entries > 0u && count < (mini_os_uint8_t)MINI_OS_PERM_EVICT_BATCH)
         {
-            mini_os_port_mpu_revoke(perm->region_base, perm->region_size, target);
-            if (mini_os_permission_evict_waiter_locked(obj, target) != MINI_OS_FALSE)
+            mini_os_permission_entry_t* entry = &perm->entries[perm->used_entries - 1u];
+            mini_os_thread_t*           target = entry->thread;
+
+            if (target != MINI_OS_NULL)
+            {
+                mini_os_port_mpu_revoke(perm->region_base, perm->region_size, target);
+                if (mini_os_permission_entry_alive(entry) != MINI_OS_FALSE)
+                    targets[count++] = target;
+            }
+            entry->thread = MINI_OS_NULL;
+            entry->thread_uid = 0u;
+            entry->cursor = 0u;
+            entry->perm = 0u;
+            perm->used_entries--;
+        }
+        more = (perm->used_entries > 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+        mini_os_wait_lock_exit(obj, irq);
+
+        for (k = 0u; k < count; k++)
+        {
+            if (mini_os_permission_evict_waiter_safe(obj, targets[k]) != MINI_OS_FALSE)
                 woken = MINI_OS_TRUE;
         }
+        if (more == MINI_OS_FALSE)
+            break;
     }
-    perm->used_entries = 0u;
-    mini_os_wait_lock_exit(obj, irq);
 
     if (woken != MINI_OS_FALSE)
         (void)mini_os_schedule_preempt();

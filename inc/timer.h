@@ -33,6 +33,8 @@ typedef struct mini_os_timer mini_os_timer_t;
 #define MINI_OS_TIMER_FLAG_DEFER 0x10    /**< Deterministic ISR: defer +1 slot if target bucket exceeds threshold */
 #define MINI_OS_TIMER_FLAG_COALESCE 0x20 /**< Tickless power save: snap expiry to nearest existing due point in window */
 #endif
+#define MINI_OS_TIMER_FLAG_DISPATCH 0x40 /**< Internal: callback currently executing outside timer lock */
+#define MINI_OS_TIMER_FLAG_DEAD 0x80     /**< Internal: delete requested; reclaim after dispatch finishes */
 
 /** @brief Timer descriptor. */
 typedef struct mini_os_timer

@@ -43,6 +43,7 @@ struct mini_os_event
 {
     mini_os_uint32_t event;           /**< Active 32-bit trigger/state bitmap */
     mini_os_uint32_t registered_bits; /**< Record bitmap: union of parked taker masks */
+    mini_os_uint16_t bit_refs[32];    /**< Per-bit waiter reference counts for O(1) wakeup filtering */
     mini_os_list_t   wait_list;       /**< Threads blocked in wait() */
     mini_os_obj_t    obj;             /**< Object lifecycle and reference count */
     mini_os_uint8_t  type;            /**< Match mode value (mini_os_event_type_t) */

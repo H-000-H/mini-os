@@ -49,6 +49,7 @@ static void unpriv_compliant_worker(void* arg)
     mini_os_err_t    deputy_err;
     mini_os_err_t    forge_err;
     mini_os_err_t    mmio_err;
+    mini_os_err_t    type_err;
     mini_os_queue_t  forged_q;
 
     (void)arg;
@@ -65,11 +66,12 @@ static void unpriv_compliant_worker(void* arg)
     forged_q.msg_base = (void*)&s_kernel_secret;
     forge_err = mini_os_queue_receive(&forged_q, &rx, 0u);
     mmio_err = mini_os_semaphore_give((mini_os_semaphore_t*)(uintptr_t)0xE000ED00u);
+    type_err = mini_os_queue_receive((mini_os_queue_t*)(void*)s_diag.topic, &rx, 0u);
 
     /* Legitimate topic read into user's own stack variable using standard API */
     (void)mini_os_topic_read(s_diag.topic, &rx, 50u);
     s_diag.rx_val = rx;
-    s_diag.err = (deputy_err == MINI_OS_ERR_PERM && forge_err == MINI_OS_ERR_PERM && mmio_err == MINI_OS_ERR_PERM) ? MINI_OS_ERR_PERM : MINI_OS_ERR_STATE;
+    s_diag.err = (deputy_err == MINI_OS_ERR_PERM && forge_err == MINI_OS_ERR_PERM && mmio_err == MINI_OS_ERR_PERM && type_err == MINI_OS_ERR_PERM) ? MINI_OS_ERR_PERM : MINI_OS_ERR_STATE;
     (void)mini_os_semaphore_give(s_diag.done_sem);
 }
 

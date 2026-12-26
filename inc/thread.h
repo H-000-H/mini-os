@@ -147,6 +147,7 @@ struct mini_os_thread
     mini_os_uint8_t        base_priority;                         /**< User-assigned priority before inheritance */
     mini_os_uint8_t        wheel_slot;                            /**< Time-wheel slot while parked; MINI_OS_TICK_WHEEL if unlinked */
     mini_os_uint8_t        core_id;                               /**< Owning CPU core index (0 .. MINI_OS_CPU_NUM - 1) */
+    mini_os_uint8_t        last_core;                             /**< Last core index that ran this thread (0xFF = migrated/unstarted) */
     mini_os_bool_t         on_cpu;                                /**< MINI_OS_TRUE while executing/context-switching on a core */
 #if MINI_OS_SMP
     mini_os_bool_t         has_migrated;                          /**< MINI_OS_TRUE once thread has experienced auto migration */
@@ -163,8 +164,11 @@ struct mini_os_thread
     mini_os_bool_t is_joining;                                    /**< MINI_OS_TRUE while a joiner is actively waiting */
     mini_os_bool_t is_terminated;                                 /**< MINI_OS_TRUE once exited */
 #endif
+    mini_os_bool_t is_heap_owned;                                 /**< MINI_OS_TRUE when TCB and stack were heap-allocated */
 #if MINI_OS_MPU
-    mini_os_bool_t is_unprivileged;                               /**< MINI_OS_TRUE for hardware-sandboxed Thread/PSP mode */
+#define MINI_OS_THREAD_MAGIC 0x4D544844u                          /**< 'MTHD' verified across unprivileged syscalls */
+    mini_os_uint32_t thread_magic;                                /**< TCB magic tag */
+    mini_os_bool_t   is_unprivileged;                             /**< MINI_OS_TRUE for hardware-sandboxed Thread/PSP mode */
 #endif
     // clang-format on
 };

@@ -18,6 +18,49 @@
 
 #define MINI_OS_MEMORY_MAGIC_ALLOC 0xA5A5A5A5u
 #define MINI_OS_MEMORY_MAGIC_FREE 0x5A5A5A5Au
+#define MINI_OS_MEMORY_FLAG_PREV_FREE 0x1u /**< Preceding physical block in same segment is free */
+#define MINI_OS_MEMORY_FLAG_LAST_SEG 0x2u  /**< Block is last physically in its segment */
+#define MINI_OS_MEMORY_FLAG_MASK 0x3u
+#define MINI_OS_MEMORY_ALIGN_LOW_MASK ((mini_os_size_t)(MINI_OS_MEMORY_ALIGN_SIZE - 1u))
+
+MINI_OS_STATIC_INLINE mini_os_size_t mini_os_mem_blk_size(const mini_os_buffer_freelist_config_t* blk)
+{
+    return (mini_os_size_t)blk->size & ~MINI_OS_MEMORY_ALIGN_LOW_MASK;
+}
+
+MINI_OS_STATIC_INLINE void mini_os_mem_blk_set(mini_os_buffer_freelist_config_t* blk, mini_os_size_t payload_bytes, mini_os_uint32_t flags)
+{
+    blk->size = (mini_os_uint32_t)((payload_bytes & ~MINI_OS_MEMORY_ALIGN_LOW_MASK) | (flags & MINI_OS_MEMORY_FLAG_MASK));
+}
+
+MINI_OS_STATIC_INLINE mini_os_uint32_t* mini_os_mem_blk_footer(mini_os_buffer_freelist_config_t* blk)
+{
+    return (mini_os_uint32_t*)((mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE + mini_os_mem_blk_size(blk) - sizeof(mini_os_uint32_t));
+}
+
+/* Map aligned payload size (>= 8) monotonically onto 23 bins (exact 8..64 B + 2-subbin log2 >= 72 B). */
+static mini_os_uint32_t mini_os_mem_bin_of(mini_os_size_t size)
+{
+    mini_os_uint32_t msb;
+    mini_os_uint32_t sub;
+    mini_os_uint32_t idx;
+
+    if (size <= 64u)
+        return (mini_os_uint32_t)((size >> 3) - 1u);
+    msb = 31u - (mini_os_uint32_t)MINI_OS_CLZ((mini_os_uint32_t)size);
+    sub = (mini_os_uint32_t)((size >> (msb - 1u)) & 1u);
+    idx = 8u + (msb - 6u) * 2u + sub;
+    return (idx < (mini_os_uint32_t)MINI_OS_MEMORY_BINS) ? idx : (mini_os_uint32_t)(MINI_OS_MEMORY_BINS - 1u);
+}
+
+static void mini_os_mem_bins_reset(struct mini_os_memory* pool)
+{
+    mini_os_uint32_t i;
+
+    pool->bin_bitmap = 0u;
+    for (i = 0u; i < (mini_os_uint32_t)MINI_OS_MEMORY_BINS; i++)
+        mini_os_list_init(&pool->free_bins[i]);
+}
 
 #if MINI_OS_SMP
 #define MINI_OS_MEMORY_LOCK_INIT(pool) mini_os_lock_init(&(pool)->lock)
@@ -29,203 +72,324 @@
 #define MINI_OS_MEMORY_LOCK_EXIT(pool, irq) ((void)(pool), mini_os_irq_restore(irq))
 #endif
 
-/* Mark block free, credit free_size (header + payload), and insert before `next_pos`. */
-static void mini_os_memory_freelist_insert_before(struct mini_os_memory* pool, mini_os_buffer_freelist_config_t* blk, mini_os_list_t* next_pos)
+/* Insert free block into size bin, write boundary footer, and update right neighbor PREV_FREE. */
+static void mini_os_memory_freelist_bin_insert(struct mini_os_memory* pool, mini_os_buffer_freelist_config_t* blk, mini_os_size_t payload_bytes, mini_os_uint32_t flags)
 {
+    mini_os_uint32_t bin = mini_os_mem_bin_of(payload_bytes);
+
+    mini_os_mem_blk_set(blk, payload_bytes, flags);
     blk->magic = MINI_OS_MEMORY_MAGIC_FREE;
-    pool->free_size += MINI_OS_MEMORY_HDR_SIZE + blk->size;
-    (void)mini_os_list_add(next_pos, next_pos->prev, &blk->node);
-}
-
-/* Push unlinked `blk` while keeping `pool->free_list` ascending by block address. */
-static void mini_os_memory_freelist_push(struct mini_os_memory* pool, mini_os_buffer_freelist_config_t* blk)
-{
-    mini_os_list_t* pos;
-
-    for (pos = pool->free_list.next; pos != &pool->free_list; pos = pos->next)
+    *mini_os_mem_blk_footer(blk) = (mini_os_uint32_t)(MINI_OS_MEMORY_HDR_SIZE + payload_bytes);
+    if ((flags & MINI_OS_MEMORY_FLAG_LAST_SEG) == 0u)
     {
-        mini_os_buffer_freelist_config_t* it = mini_os_container_of(pos, mini_os_buffer_freelist_config_t, node);
+        mini_os_buffer_freelist_config_t* right = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE + payload_bytes);
 
-        if ((mini_os_uint8_t*)it > (mini_os_uint8_t*)blk)
-            break;
+        right->size |= MINI_OS_MEMORY_FLAG_PREV_FREE;
     }
-    mini_os_memory_freelist_insert_before(pool, blk, pos);
+    mini_os_list_init(&blk->node);
+    (void)mini_os_list_tail(&blk->node, &pool->free_bins[bin]);
+    pool->bin_bitmap |= (1u << bin);
+    pool->free_size += MINI_OS_MEMORY_HDR_SIZE + payload_bytes;
 }
 
-/* Insert `blk` in address order with early-exit and coalesce only with direct left/right neighbors. */
+static void mini_os_memory_freelist_bin_unlink(struct mini_os_memory* pool, mini_os_buffer_freelist_config_t* blk)
+{
+    mini_os_size_t   payload = mini_os_mem_blk_size(blk);
+    mini_os_uint32_t bin = mini_os_mem_bin_of(payload);
+
+    mini_os_list_remove(&blk->node);
+    if (mini_os_list_is_empty(&pool->free_bins[bin]) != MINI_OS_FALSE)
+        pool->bin_bitmap &= ~(1u << bin);
+    pool->free_size -= MINI_OS_MEMORY_HDR_SIZE + payload;
+}
+
+/* O(1) physical boundary-tag coalesce with left/right neighbors inside same segment. */
 static void mini_os_memory_freelist_merge(struct mini_os_memory* pool, mini_os_buffer_freelist_config_t* blk)
 {
-    mini_os_list_t*                   next_pos;
-    mini_os_buffer_freelist_config_t* left_it = MINI_OS_NULL;
-    mini_os_buffer_freelist_config_t* right_it = MINI_OS_NULL;
-    mini_os_size_t                    blk_bytes = MINI_OS_MEMORY_HDR_SIZE + blk->size;
-    mini_os_uint8_t*                  blk_end = (mini_os_uint8_t*)blk + blk_bytes;
+    mini_os_size_t   payload = mini_os_mem_blk_size(blk);
+    mini_os_uint32_t flags = (mini_os_uint32_t)blk->size & MINI_OS_MEMORY_FLAG_MASK;
 
-    for (next_pos = pool->free_list.next; next_pos != &pool->free_list; next_pos = next_pos->next)
+    if ((flags & MINI_OS_MEMORY_FLAG_PREV_FREE) != 0u)
     {
-        mini_os_buffer_freelist_config_t* it = mini_os_container_of(next_pos, mini_os_buffer_freelist_config_t, node);
+        mini_os_uint32_t                  prev_total = *((const mini_os_uint32_t*)((const mini_os_uint8_t*)blk - sizeof(mini_os_uint32_t)));
+        mini_os_buffer_freelist_config_t* left = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)blk - prev_total);
 
-        if ((mini_os_uint8_t*)it > (mini_os_uint8_t*)blk)
+        if (left->magic == MINI_OS_MEMORY_MAGIC_FREE)
         {
-            right_it = it;
-            break;
+            mini_os_uint32_t left_prev = (mini_os_uint32_t)left->size & MINI_OS_MEMORY_FLAG_PREV_FREE;
+
+            mini_os_memory_freelist_bin_unlink(pool, left);
+            payload += MINI_OS_MEMORY_HDR_SIZE + mini_os_mem_blk_size(left);
+            flags = left_prev | (flags & MINI_OS_MEMORY_FLAG_LAST_SEG);
+            blk = left;
         }
     }
 
-    if (next_pos->prev != &pool->free_list)
+    if ((flags & MINI_OS_MEMORY_FLAG_LAST_SEG) == 0u)
     {
-        mini_os_buffer_freelist_config_t* cand = mini_os_container_of(next_pos->prev, mini_os_buffer_freelist_config_t, node);
+        mini_os_buffer_freelist_config_t* right = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)blk + MINI_OS_MEMORY_HDR_SIZE + payload);
 
-        if ((mini_os_uint8_t*)cand + MINI_OS_MEMORY_HDR_SIZE + cand->size == (mini_os_uint8_t*)blk)
-            left_it = cand;
-    }
-    if (right_it != MINI_OS_NULL && blk_end != (mini_os_uint8_t*)right_it)
-        right_it = MINI_OS_NULL;
-
-    if (left_it != MINI_OS_NULL)
-    {
-        left_it->size += blk_bytes;
-        pool->free_size += blk_bytes;
-        if (right_it != MINI_OS_NULL)
+        if (right->magic == MINI_OS_MEMORY_MAGIC_FREE)
         {
-            left_it->size += MINI_OS_MEMORY_HDR_SIZE + right_it->size;
-            mini_os_list_remove(&right_it->node);
+            mini_os_uint32_t right_last = (mini_os_uint32_t)right->size & MINI_OS_MEMORY_FLAG_LAST_SEG;
+
+            mini_os_memory_freelist_bin_unlink(pool, right);
+            payload += MINI_OS_MEMORY_HDR_SIZE + mini_os_mem_blk_size(right);
+            flags = (flags & MINI_OS_MEMORY_FLAG_PREV_FREE) | right_last;
         }
-        return;
     }
 
-    if (right_it != MINI_OS_NULL)
-    {
-        blk->size += MINI_OS_MEMORY_HDR_SIZE + right_it->size;
-        blk->magic = MINI_OS_MEMORY_MAGIC_FREE;
-        pool->free_size += blk_bytes;
-        (void)mini_os_list_add(right_it->node.next, &right_it->node, &blk->node);
-        mini_os_list_remove(&right_it->node);
-        return;
-    }
-
-    mini_os_memory_freelist_insert_before(pool, blk, next_pos);
+    mini_os_memory_freelist_bin_insert(pool, blk, payload, flags);
 }
 
-/* First-fit freelist search; splits remainder in-place keeping address order. */
+/* Validate and align allocation size without integer wrap. */
+static mini_os_bool_t mini_os_memory_align_size_checked(mini_os_size_t size, mini_os_size_t align, mini_os_size_t* out)
+{
+    if (size == 0u || align == 0u || (align & (align - 1u)) != 0u)
+        return MINI_OS_FALSE;
+    if (size > ((mini_os_size_t)-1) - (align - 1u))
+        return MINI_OS_FALSE;
+    *out = MINI_OS_MEMORY_ALIGN_UP(size, align);
+    return MINI_OS_TRUE;
+}
+
+/* Align [mem, mem + len) inward to 8-byte boundaries without integer wrap. */
+static mini_os_bool_t mini_os_memory_align_span(void* mem, mini_os_size_t len, mini_os_uint8_t** out_base, mini_os_size_t* out_len)
+{
+    mini_os_size_t addr;
+    mini_os_size_t end_raw;
+    mini_os_size_t aligned_start;
+    mini_os_size_t aligned_end;
+
+    if (mem == MINI_OS_NULL || out_base == MINI_OS_NULL || out_len == MINI_OS_NULL)
+        return MINI_OS_FALSE;
+    addr = (mini_os_size_t)mem;
+    if (len > ((mini_os_size_t)-1) - addr)
+        return MINI_OS_FALSE;
+    end_raw = addr + len;
+    if (addr > ((mini_os_size_t)-1) - (MINI_OS_MEMORY_ALIGN_SIZE - 1u))
+        return MINI_OS_FALSE;
+    aligned_start = MINI_OS_MEMORY_ALIGN_UP(addr, MINI_OS_MEMORY_ALIGN_SIZE);
+    aligned_end = MINI_OS_MEMORY_ALIGN_DOWN(end_raw, MINI_OS_MEMORY_ALIGN_SIZE);
+    if (aligned_end <= aligned_start)
+        return MINI_OS_FALSE;
+    if (aligned_end - aligned_start < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+        return MINI_OS_FALSE;
+    *out_base = (mini_os_uint8_t*)aligned_start;
+    *out_len = aligned_end - aligned_start;
+    return MINI_OS_TRUE;
+}
+
+static mini_os_bool_t mini_os_memory_ranges_overlap(const mini_os_uint8_t* a_start, mini_os_size_t a_len, const mini_os_uint8_t* b_start, mini_os_size_t b_len)
+{
+    if (a_start == MINI_OS_NULL || b_start == MINI_OS_NULL || a_len == 0u || b_len == 0u)
+        return MINI_OS_FALSE;
+    return ((mini_os_size_t)a_start < (mini_os_size_t)b_start + b_len &&
+            (mini_os_size_t)b_start < (mini_os_size_t)a_start + a_len) ? MINI_OS_TRUE : MINI_OS_FALSE;
+}
+
+/* Segregated O(1) bin search with remainder split keeping physical boundary tags consistent. */
 static mini_os_buffer_freelist_config_t* mini_os_memory_freelist_alloc(struct mini_os_memory* pool, mini_os_size_t size)
 {
-    mini_os_list_t* node;
+    mini_os_buffer_freelist_config_t* it = MINI_OS_NULL;
+    mini_os_uint32_t                  bin;
+    mini_os_uint32_t                  bigger_mask;
+    mini_os_size_t                    it_size;
+    mini_os_uint32_t                  orig_flags;
+    mini_os_size_t                    remain;
 
-    size = MINI_OS_MEMORY_ALIGN_UP(size, MINI_OS_MEMORY_ALIGN_SIZE);
-    for (node = pool->free_list.next; node != &pool->free_list; node = node->next)
+    if (mini_os_memory_align_size_checked(size, MINI_OS_MEMORY_ALIGN_SIZE, &size) == MINI_OS_FALSE)
+        return MINI_OS_NULL;
+
+    bin = mini_os_mem_bin_of(size);
+    if ((pool->bin_bitmap & (1u << bin)) != 0u)
     {
-        mini_os_buffer_freelist_config_t* it = mini_os_container_of(node, mini_os_buffer_freelist_config_t, node);
+        mini_os_list_t* node;
 
-        if (it->size < size)
-            continue;
+        for (node = pool->free_bins[bin].next; node != &pool->free_bins[bin]; node = node->next)
         {
-            mini_os_size_t  remain = it->size - size;
-            mini_os_list_t* next_pos = it->node.next;
+            mini_os_buffer_freelist_config_t* cand = mini_os_container_of(node, mini_os_buffer_freelist_config_t, node);
 
-            pool->free_size -= MINI_OS_MEMORY_HDR_SIZE + it->size;
-            mini_os_list_remove(&it->node);
-            if (remain >= MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+            if (mini_os_mem_blk_size(cand) >= size)
             {
-                mini_os_buffer_freelist_config_t* split = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)it + MINI_OS_MEMORY_HDR_SIZE + size);
-                split->size = remain - MINI_OS_MEMORY_HDR_SIZE;
-                mini_os_list_init(&split->node);
-                mini_os_memory_freelist_insert_before(pool, split, next_pos);
-                it->size = size;
+                it = cand;
+                break;
             }
-            it->magic = MINI_OS_MEMORY_MAGIC_ALLOC;
-            return it;
         }
     }
-    return MINI_OS_NULL;
+
+    if (it == MINI_OS_NULL)
+    {
+        bigger_mask = pool->bin_bitmap & ~((1u << (bin + 1u)) - 1u);
+        while (bigger_mask != 0u)
+        {
+            mini_os_uint32_t next_bin = (mini_os_uint32_t)MINI_OS_CTZ(bigger_mask);
+
+            bigger_mask &= (bigger_mask - 1u);
+            if (next_bin < (mini_os_uint32_t)(MINI_OS_MEMORY_BINS - 1u))
+            {
+                /* Every block in any higher bin strictly exceeds max size of bin. */
+                it = mini_os_container_of(pool->free_bins[next_bin].next, mini_os_buffer_freelist_config_t, node);
+                break;
+            }
+            {
+                mini_os_list_t* node;
+
+                for (node = pool->free_bins[next_bin].next; node != &pool->free_bins[next_bin]; node = node->next)
+                {
+                    mini_os_buffer_freelist_config_t* cand = mini_os_container_of(node, mini_os_buffer_freelist_config_t, node);
+
+                    if (mini_os_mem_blk_size(cand) >= size)
+                    {
+                        it = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (it == MINI_OS_NULL)
+        return MINI_OS_NULL;
+
+    it_size = mini_os_mem_blk_size(it);
+    orig_flags = (mini_os_uint32_t)it->size & MINI_OS_MEMORY_FLAG_MASK;
+    mini_os_memory_freelist_bin_unlink(pool, it);
+
+    remain = it_size - size;
+    if (remain >= MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+    {
+        mini_os_buffer_freelist_config_t* split = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)it + MINI_OS_MEMORY_HDR_SIZE + size);
+
+        mini_os_memory_freelist_bin_insert(pool, split, remain - MINI_OS_MEMORY_HDR_SIZE, orig_flags & MINI_OS_MEMORY_FLAG_LAST_SEG);
+        mini_os_mem_blk_set(it, size, orig_flags & MINI_OS_MEMORY_FLAG_PREV_FREE);
+    }
+    else
+    {
+        mini_os_mem_blk_set(it, it_size, orig_flags);
+        if ((orig_flags & MINI_OS_MEMORY_FLAG_LAST_SEG) == 0u)
+        {
+            mini_os_buffer_freelist_config_t* right = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)it + MINI_OS_MEMORY_HDR_SIZE + it_size);
+
+            right->size &= ~MINI_OS_MEMORY_FLAG_PREV_FREE;
+        }
+    }
+    it->magic = MINI_OS_MEMORY_MAGIC_ALLOC;
+    return it;
 }
 
-/* Freelist search returning a payload aligned to power-of-2 `align` (>= 8). */
+/* Segregated bin search returning a payload aligned to power-of-2 `align` (>= 8). */
 static mini_os_buffer_freelist_config_t* mini_os_memory_freelist_alloc_aligned(struct mini_os_memory* pool, mini_os_size_t align, mini_os_size_t size)
 {
-    mini_os_list_t* node;
+    mini_os_uint32_t start_bin;
+    mini_os_uint32_t bm;
 
     if (align < MINI_OS_MEMORY_ALIGN_SIZE)
         align = MINI_OS_MEMORY_ALIGN_SIZE;
+    if (mini_os_memory_align_size_checked(size, MINI_OS_MEMORY_ALIGN_SIZE, &size) == MINI_OS_FALSE)
+        return MINI_OS_NULL;
     if ((align & (align - 1u)) != 0u)
         return MINI_OS_NULL;
-    size = MINI_OS_MEMORY_ALIGN_UP(size, MINI_OS_MEMORY_ALIGN_SIZE);
 
-    for (node = pool->free_list.next; node != &pool->free_list; node = node->next)
+    start_bin = mini_os_mem_bin_of(size);
+    bm = pool->bin_bitmap & ~((1u << start_bin) - 1u);
+    while (bm != 0u)
     {
-        mini_os_buffer_freelist_config_t* it = mini_os_container_of(node, mini_os_buffer_freelist_config_t, node);
-        mini_os_uint8_t*                  payload_start = (mini_os_uint8_t*)it + MINI_OS_MEMORY_HDR_SIZE;
-        mini_os_uint8_t*                  block_end = payload_start + it->size;
-        mini_os_size_t                    aligned_addr = MINI_OS_MEMORY_ALIGN_UP((mini_os_size_t)payload_start, align);
-        mini_os_uint8_t*                  aligned_payload = (mini_os_uint8_t*)aligned_addr;
-        mini_os_size_t                    prefix_bytes;
-        mini_os_size_t                    remain;
-        mini_os_buffer_freelist_config_t* alloc_blk;
-        mini_os_list_t*                   next_pos;
+        mini_os_uint32_t bin = (mini_os_uint32_t)MINI_OS_CTZ(bm);
+        mini_os_list_t*  node;
 
-        if (aligned_addr < (mini_os_size_t)payload_start || aligned_payload > block_end)
-            continue;
-        if (aligned_payload != payload_start)
+        bm &= (bm - 1u);
+        for (node = pool->free_bins[bin].next; node != &pool->free_bins[bin]; node = node->next)
         {
-            prefix_bytes = (mini_os_size_t)(aligned_payload - payload_start);
-            if (prefix_bytes < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+            mini_os_buffer_freelist_config_t* it = mini_os_container_of(node, mini_os_buffer_freelist_config_t, node);
+            mini_os_size_t                    it_size = mini_os_mem_blk_size(it);
+            mini_os_uint8_t*                  payload_start = (mini_os_uint8_t*)it + MINI_OS_MEMORY_HDR_SIZE;
+            mini_os_uint8_t*                  block_end = payload_start + it_size;
+            mini_os_size_t                    aligned_addr;
+            mini_os_uint8_t*                  aligned_payload;
+            mini_os_size_t                    prefix_bytes;
+            mini_os_size_t                    remain;
+            mini_os_uint32_t                  orig_flags;
+            mini_os_uint32_t                  alloc_prev;
+            mini_os_buffer_freelist_config_t* alloc_blk;
+
+            if ((mini_os_size_t)payload_start > ((mini_os_size_t)-1) - (align - 1u))
+                continue;
+            aligned_addr = MINI_OS_MEMORY_ALIGN_UP((mini_os_size_t)payload_start, align);
+            aligned_payload = (mini_os_uint8_t*)aligned_addr;
+            if (aligned_addr < (mini_os_size_t)payload_start || aligned_payload > block_end)
+                continue;
+            while (aligned_payload != payload_start &&
+                   (mini_os_size_t)(aligned_payload - payload_start) < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
             {
                 if ((mini_os_size_t)(block_end - aligned_payload) < align)
-                    continue;
+                {
+                    aligned_payload = MINI_OS_NULL;
+                    break;
+                }
                 aligned_payload += align;
             }
-        }
-        if ((mini_os_size_t)(block_end - aligned_payload) < size)
-            continue;
+            if (aligned_payload == MINI_OS_NULL || (mini_os_size_t)(block_end - aligned_payload) < size)
+                continue;
 
-        next_pos = it->node.next;
-        pool->free_size -= MINI_OS_MEMORY_HDR_SIZE + it->size;
-        mini_os_list_remove(&it->node);
+            orig_flags = (mini_os_uint32_t)it->size & MINI_OS_MEMORY_FLAG_MASK;
+            mini_os_memory_freelist_bin_unlink(pool, it);
 
-        if (aligned_payload == payload_start)
-        {
-            alloc_blk = it;
-        }
-        else
-        {
-            prefix_bytes = (mini_os_size_t)(aligned_payload - payload_start);
-            alloc_blk = (mini_os_buffer_freelist_config_t*)(aligned_payload - MINI_OS_MEMORY_HDR_SIZE);
-            it->size = prefix_bytes - MINI_OS_MEMORY_HDR_SIZE;
-            mini_os_list_init(&it->node);
-            mini_os_memory_freelist_insert_before(pool, it, next_pos);
-        }
+            if (aligned_payload == payload_start)
+            {
+                alloc_blk = it;
+                alloc_prev = orig_flags & MINI_OS_MEMORY_FLAG_PREV_FREE;
+            }
+            else
+            {
+                prefix_bytes = (mini_os_size_t)(aligned_payload - payload_start);
+                alloc_blk = (mini_os_buffer_freelist_config_t*)(aligned_payload - MINI_OS_MEMORY_HDR_SIZE);
+                mini_os_memory_freelist_bin_insert(pool, it, prefix_bytes - MINI_OS_MEMORY_HDR_SIZE, orig_flags & MINI_OS_MEMORY_FLAG_PREV_FREE);
+                alloc_prev = MINI_OS_MEMORY_FLAG_PREV_FREE;
+            }
 
-        remain = (mini_os_size_t)(block_end - (aligned_payload + size));
-        if (remain >= MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
-        {
-            mini_os_buffer_freelist_config_t* split = (mini_os_buffer_freelist_config_t*)(aligned_payload + size);
+            remain = (mini_os_size_t)(block_end - (aligned_payload + size));
+            if (remain >= MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+            {
+                mini_os_buffer_freelist_config_t* split = (mini_os_buffer_freelist_config_t*)(aligned_payload + size);
 
-            split->size = remain - MINI_OS_MEMORY_HDR_SIZE;
-            mini_os_list_init(&split->node);
-            mini_os_memory_freelist_insert_before(pool, split, next_pos);
-            alloc_blk->size = size;
+                mini_os_memory_freelist_bin_insert(pool, split, remain - MINI_OS_MEMORY_HDR_SIZE, orig_flags & MINI_OS_MEMORY_FLAG_LAST_SEG);
+                mini_os_mem_blk_set(alloc_blk, size, alloc_prev);
+            }
+            else
+            {
+                mini_os_uint32_t alloc_last = orig_flags & MINI_OS_MEMORY_FLAG_LAST_SEG;
+
+                mini_os_mem_blk_set(alloc_blk, size + remain, alloc_prev | alloc_last);
+                if (alloc_last == 0u)
+                {
+                    mini_os_buffer_freelist_config_t* right = (mini_os_buffer_freelist_config_t*)(aligned_payload + size + remain);
+
+                    right->size &= ~MINI_OS_MEMORY_FLAG_PREV_FREE;
+                }
+            }
+            alloc_blk->magic = MINI_OS_MEMORY_MAGIC_ALLOC;
+            return alloc_blk;
         }
-        else
-        {
-            alloc_blk->size = size + remain;
-        }
-        alloc_blk->magic = MINI_OS_MEMORY_MAGIC_ALLOC;
-        return alloc_blk;
     }
     return MINI_OS_NULL;
 }
 
-/* Validate header magic/alignment (rejects double-free or corruption) and coalesce. */
+/* Validate header magic/alignment (rejects double-free or corruption) and coalesce in O(1). */
 static mini_os_bool_t mini_os_memory_freelist_free(struct mini_os_memory* pool, void* ptr)
 {
     mini_os_buffer_freelist_config_t* blk;
+    mini_os_size_t                    blk_sz;
 
-    if (((mini_os_size_t)ptr & (MINI_OS_MEMORY_ALIGN_SIZE - 1u)) != 0u)
+    if (((mini_os_size_t)ptr & MINI_OS_MEMORY_ALIGN_LOW_MASK) != 0u)
         return MINI_OS_FALSE;
     blk = (mini_os_buffer_freelist_config_t*)((mini_os_uint8_t*)ptr - MINI_OS_MEMORY_HDR_SIZE);
     if (blk->magic != MINI_OS_MEMORY_MAGIC_ALLOC)
         return MINI_OS_FALSE;
-    if ((blk->size & (MINI_OS_MEMORY_ALIGN_SIZE - 1)) != 0)
+    if ((blk->size & (MINI_OS_MEMORY_ALIGN_LOW_MASK & ~MINI_OS_MEMORY_FLAG_MASK)) != 0u)
+        return MINI_OS_FALSE;
+    blk_sz = mini_os_mem_blk_size(blk);
+    if (blk_sz < MINI_OS_MEMORY_ALIGN_SIZE)
         return MINI_OS_FALSE;
     blk->magic = MINI_OS_MEMORY_MAGIC_FREE;
     mini_os_list_init(&blk->node);
@@ -262,14 +426,24 @@ static mini_os_bool_t mini_os_memory_ptr_in_segments(const struct mini_os_memory
         const mini_os_uint8_t* base = pool->segs[i].base;
         const mini_os_uint8_t* end = base + pool->segs[i].len;
 
-        if ((const mini_os_uint8_t*)ptr >= base + MINI_OS_MEMORY_HDR_SIZE && (const mini_os_uint8_t*)ptr <= end)
+        if ((const mini_os_uint8_t*)ptr >= base + MINI_OS_MEMORY_HDR_SIZE && (const mini_os_uint8_t*)ptr < end)
             return MINI_OS_TRUE;
     }
     return MINI_OS_FALSE;
 }
 
-/* Shared slab helpers: page `i` serves class `i % CLASS_COUNT`; free slots embed next-links. */
+/* Shared slab helpers: page `i` serves class `i % CLASS_COUNT`; free slots embed next-links + free cookie. */
 #if defined(CONFIG_OPEN_SLAB) || defined(CONFIG_MINI_OS_SLAB_STATIC)
+
+static mini_os_uint32_t* mini_os_slab_slot_tag(void* ptr)
+{
+    return (mini_os_uint32_t*)((mini_os_single_list_t*)ptr + 1);
+}
+
+static mini_os_uint32_t mini_os_slab_free_cookie(const mini_os_single_list_t* free_list)
+{
+    return MINI_OS_MEMORY_MAGIC_FREE ^ (mini_os_uint32_t)(mini_os_size_t)free_list;
+}
 
 /* Map `size` to class `0..CLASS_COUNT-1`, or `CLASS_COUNT` if above max slab size. */
 static mini_os_uint32_t mini_os_slab_class_of(mini_os_size_t size)
@@ -287,6 +461,7 @@ static mini_os_uint32_t mini_os_slab_class_of(mini_os_size_t size)
 static void mini_os_slab_zone_link(mini_os_uint8_t* base, mini_os_size_t zone_size, mini_os_single_list_t* free_list)
 {
     mini_os_size_t   seg_total = zone_size / MINI_OS_SLAB_PAGE_SIZE;
+    mini_os_uint32_t cookie = mini_os_slab_free_cookie(free_list);
     mini_os_size_t   i;
     mini_os_uint32_t cls;
 
@@ -302,6 +477,7 @@ static void mini_os_slab_zone_link(mini_os_uint8_t* base, mini_os_size_t zone_si
             mini_os_single_list_t* slot = (mini_os_single_list_t*)(base + i * MINI_OS_SLAB_PAGE_SIZE + j * slot_size);
 
             mini_os_single_list_init(slot);
+            *mini_os_slab_slot_tag(slot) = cookie;
             mini_os_single_list_push_heap(&free_list[cls], slot);
         }
     }
@@ -316,16 +492,18 @@ static void* mini_os_slab_class_alloc(mini_os_single_list_t* free_list, mini_os_
         return MINI_OS_NULL;
     slot = free_list[cls].next;
     mini_os_single_list_remove(slot, &free_list[cls]);
+    *mini_os_slab_slot_tag(slot) = 0u;
     return (void*)slot;
 }
 
-/* Return slot to page-derived class: 1 = freed, 0 = outside zone, -1 = misaligned. */
+/* Return slot to page-derived class: 1 = freed, 0 = outside zone, -1 = misaligned or double-free. */
 static mini_os_int32_t mini_os_slab_zone_free(const mini_os_uint8_t* base, mini_os_size_t zone_size, mini_os_single_list_t* free_list, void* ptr)
 {
     const mini_os_uint8_t* p = (const mini_os_uint8_t*)ptr;
     mini_os_size_t         offset;
     mini_os_size_t         slot_size;
     mini_os_uint32_t       cls;
+    mini_os_uint32_t       cookie;
 
     if (zone_size == 0 || p < base || p >= base + zone_size)
         return 0;
@@ -337,7 +515,19 @@ static mini_os_int32_t mini_os_slab_zone_free(const mini_os_uint8_t* base, mini_
     {
         mini_os_single_list_t* slot = (mini_os_single_list_t*)ptr;
 
+        cookie = mini_os_slab_free_cookie(free_list);
+        if (*mini_os_slab_slot_tag(slot) == cookie)
+        {
+            mini_os_single_list_t* it;
+
+            for (it = free_list[cls].next; it != &free_list[cls]; it = it->next)
+            {
+                if (it == slot)
+                    return -1;
+            }
+        }
         mini_os_single_list_init(slot);
+        *mini_os_slab_slot_tag(slot) = cookie;
         mini_os_single_list_push_heap(&free_list[cls], slot);
     }
     return 1;
@@ -384,14 +574,16 @@ static mini_os_int32_t mini_os_memory_slab_free(struct mini_os_memory* pool, voi
 mini_os_err_t mini_os_memory_init(mini_os_memory_t* pool, const mini_os_memory_config_t* config)
 {
     mini_os_buffer_freelist_config_t* whole;
+    mini_os_uint8_t*                  aligned_base;
+    mini_os_size_t                    aligned_len;
     mini_os_size_t                    name_len;
 #ifdef CONFIG_OPEN_SLAB
     mini_os_uint32_t cls;
 #endif
 
-    if (pool == MINI_OS_NULL || config == MINI_OS_NULL || config->static_mem == MINI_OS_NULL)
+    if (pool == MINI_OS_NULL || config == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    if (config->static_len < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+    if (mini_os_memory_align_span(config->static_mem, config->static_len, &aligned_base, &aligned_len) == MINI_OS_FALSE)
         return MINI_OS_ERR_INVAL;
 
     name_len = 0;
@@ -405,15 +597,15 @@ mini_os_err_t mini_os_memory_init(mini_os_memory_t* pool, const mini_os_memory_c
     }
     pool->name[name_len] = '\0';
 
-    pool->pool_base = (mini_os_uint8_t*)config->static_mem;
-    pool->pool_size = config->static_len;
-    pool->total_size = config->static_len;
+    pool->pool_base = aligned_base;
+    pool->pool_size = aligned_len;
+    pool->total_size = aligned_len;
     pool->free_size = 0;
-    mini_os_list_init(&pool->free_list);
+    mini_os_mem_bins_reset(pool);
     MINI_OS_MEMORY_LOCK_INIT(pool);
     pool->seg_count = 0;
-    MINI_OS_ATOMIC_STORE(&pool->used_count, 0, MINI_OS_SEQ_CST);
-    MINI_OS_ATOMIC_STORE(&pool->peak, 0, MINI_OS_SEQ_CST);
+    MINI_OS_ATOMIC_STORE(&pool->used_count, 0, MINI_OS_RELEASE);
+    MINI_OS_ATOMIC_STORE(&pool->peak, 0, MINI_OS_RELEASE);
 #ifdef CONFIG_OPEN_SLAB
     for (cls = 0; cls < (mini_os_uint32_t)MINI_OS_SLAB_CLASS_COUNT; cls++)
         mini_os_single_list_init(&pool->slab_free[cls]);
@@ -425,42 +617,60 @@ mini_os_err_t mini_os_memory_init(mini_os_memory_t* pool, const mini_os_memory_c
     /* Carve optional slab zone at pool head, then push remainder as one free block. */
     {
         mini_os_uint8_t* free_base = pool->pool_base;
-        mini_os_size_t   free_len = config->static_len;
+        mini_os_size_t   free_len = aligned_len;
 
 #ifdef CONFIG_OPEN_SLAB
         if (mini_os_memory_slab_zone_setup(pool, free_base, free_len) != MINI_OS_OK)
         {
+            pool->pool_base = MINI_OS_NULL;
+            pool->pool_size = 0;
+            pool->total_size = 0;
             return MINI_OS_ERR_NOMEM;
         }
         free_base += pool->slab_size;
         free_len -= pool->slab_size;
+        if (free_len < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+        {
+            pool->pool_base = MINI_OS_NULL;
+            pool->pool_size = 0;
+            pool->total_size = 0;
+            pool->slab_base = MINI_OS_NULL;
+            pool->slab_size = 0;
+            pool->slab_page_count = 0;
+            return MINI_OS_ERR_NOMEM;
+        }
 #endif
         if (mini_os_memory_seg_add(pool, free_base, free_len) != 0)
+        {
+            pool->pool_base = MINI_OS_NULL;
+            pool->pool_size = 0;
+            pool->total_size = 0;
             return MINI_OS_ERR_NOSPC;
+        }
         whole = (mini_os_buffer_freelist_config_t*)free_base;
-        whole->size = free_len - MINI_OS_MEMORY_HDR_SIZE;
-        mini_os_list_init(&whole->node);
-        mini_os_memory_freelist_push(pool, whole);
+        mini_os_memory_freelist_bin_insert(pool, whole, free_len - MINI_OS_MEMORY_HDR_SIZE, MINI_OS_MEMORY_FLAG_LAST_SEG);
     }
     return MINI_OS_OK;
 }
 
 mini_os_err_t mini_os_memory_deinit(mini_os_memory_t* pool)
 {
+    mini_os_irq_t lock_state;
 #ifdef CONFIG_OPEN_SLAB
     mini_os_uint32_t cls;
 #endif
 
     if (pool == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    mini_os_list_init(&pool->free_list);
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
+    mini_os_mem_bins_reset(pool);
     pool->seg_count = 0;
     pool->pool_base = MINI_OS_NULL;
     pool->pool_size = 0;
     pool->total_size = 0;
     pool->free_size = 0;
-    MINI_OS_ATOMIC_STORE(&pool->used_count, 0, MINI_OS_SEQ_CST);
-    MINI_OS_ATOMIC_STORE(&pool->peak, 0, MINI_OS_SEQ_CST);
+    MINI_OS_ATOMIC_STORE(&pool->used_count, 0, MINI_OS_RELEASE);
+    MINI_OS_ATOMIC_STORE(&pool->peak, 0, MINI_OS_RELEASE);
 #ifdef CONFIG_OPEN_SLAB
     for (cls = 0; cls < (mini_os_uint32_t)MINI_OS_SLAB_CLASS_COUNT; cls++)
         mini_os_single_list_init(&pool->slab_free[cls]);
@@ -468,17 +678,18 @@ mini_os_err_t mini_os_memory_deinit(mini_os_memory_t* pool)
     pool->slab_size = 0;
     pool->slab_page_count = 0;
 #endif
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return MINI_OS_OK;
 }
 
-/* Update `used_count` and `peak` (caller holds IRQ lock). */
+/* Update `used_count` and `peak` (caller holds pool lock). */
 static void mini_os_memory_count_alloc(struct mini_os_memory* pool)
 {
-    mini_os_uint32_t used = MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_SEQ_CST) + 1;
+    mini_os_uint32_t used = MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_RELAXED) + 1u;
 
-    MINI_OS_ATOMIC_STORE(&pool->used_count, used, MINI_OS_SEQ_CST);
-    if (used > MINI_OS_ATOMIC_LOAD(&pool->peak, MINI_OS_SEQ_CST))
-        MINI_OS_ATOMIC_STORE(&pool->peak, used, MINI_OS_SEQ_CST);
+    MINI_OS_ATOMIC_STORE(&pool->used_count, used, MINI_OS_RELEASE);
+    if (used > MINI_OS_ATOMIC_LOAD(&pool->peak, MINI_OS_RELAXED))
+        MINI_OS_ATOMIC_STORE(&pool->peak, used, MINI_OS_RELEASE);
 }
 
 void* mini_os_memory_alloc(mini_os_memory_t* pool, mini_os_size_t size)
@@ -546,10 +757,10 @@ mini_os_err_t mini_os_memory_free(mini_os_memory_t* pool, void* ptr)
     }
     if (freed == MINI_OS_TRUE)
     {
-        mini_os_uint32_t used = MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_SEQ_CST);
+        mini_os_uint32_t used = MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_RELAXED);
 
-        if (used > 0)
-            MINI_OS_ATOMIC_STORE(&pool->used_count, used - 1, MINI_OS_SEQ_CST);
+        if (used > 0u)
+            MINI_OS_ATOMIC_STORE(&pool->used_count, used - 1u, MINI_OS_RELEASE);
     }
     MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return (freed == MINI_OS_TRUE) ? MINI_OS_OK : MINI_OS_ERR_INVAL;
@@ -558,21 +769,42 @@ mini_os_err_t mini_os_memory_free(mini_os_memory_t* pool, void* ptr)
 mini_os_err_t mini_os_memory_expand(mini_os_memory_t* pool, void* mem, mini_os_size_t len)
 {
     mini_os_buffer_freelist_config_t* seg;
+    mini_os_uint8_t*                  seg_base;
+    mini_os_size_t                    seg_len;
+    mini_os_uint32_t                  i;
     mini_os_irq_t                     lock_state;
 
-    if (pool == MINI_OS_NULL || mem == MINI_OS_NULL || len < MINI_OS_MEMORY_HDR_SIZE + MINI_OS_MEMORY_MIN_BLOCK)
+    if (pool == MINI_OS_NULL || mini_os_memory_align_span(mem, len, &seg_base, &seg_len) == MINI_OS_FALSE)
         return MINI_OS_ERR_INVAL;
     lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
-    if (mini_os_memory_seg_add(pool, (mini_os_uint8_t*)mem, len) != 0)
+    if (pool->pool_base == MINI_OS_NULL)
+    {
+        MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
+        return MINI_OS_ERR_INVAL;
+    }
+#ifdef CONFIG_OPEN_SLAB
+    if (mini_os_memory_ranges_overlap(seg_base, seg_len, pool->slab_base, pool->slab_size) != MINI_OS_FALSE)
+    {
+        MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
+        return MINI_OS_ERR_INVAL;
+    }
+#endif
+    for (i = 0; i < pool->seg_count; i++)
+    {
+        if (mini_os_memory_ranges_overlap(seg_base, seg_len, pool->segs[i].base, pool->segs[i].len) != MINI_OS_FALSE)
+        {
+            MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
+            return MINI_OS_ERR_INVAL;
+        }
+    }
+    if (mini_os_memory_seg_add(pool, seg_base, seg_len) != 0)
     {
         MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
         return MINI_OS_ERR_NOSPC;
     }
-    seg = (mini_os_buffer_freelist_config_t*)mem;
-    seg->size = len - MINI_OS_MEMORY_HDR_SIZE;
-    mini_os_list_init(&seg->node);
-    mini_os_memory_freelist_merge(pool, seg);
-    pool->total_size += len;
+    seg = (mini_os_buffer_freelist_config_t*)seg_base;
+    mini_os_memory_freelist_bin_insert(pool, seg, seg_len - MINI_OS_MEMORY_HDR_SIZE, MINI_OS_MEMORY_FLAG_LAST_SEG);
+    pool->total_size += seg_len;
     MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return MINI_OS_OK;
 }
@@ -590,13 +822,14 @@ mini_os_size_t mini_os_memory_size(const mini_os_memory_t* pool)
 
 mini_os_size_t mini_os_memory_free_space(const mini_os_memory_t* pool)
 {
-    mini_os_size_t total;
+    mini_os_size_t total = 0u;
     mini_os_irq_t  lock_state;
 
-    if (pool == MINI_OS_NULL || pool->pool_base == MINI_OS_NULL)
+    if (pool == MINI_OS_NULL)
         return 0;
     lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
-    total = pool->free_size;
+    if (pool->pool_base != MINI_OS_NULL)
+        total = pool->free_size;
     MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return total;
 }
@@ -605,21 +838,25 @@ mini_os_uint32_t mini_os_memory_used(const mini_os_memory_t* pool)
 {
     if (pool == MINI_OS_NULL)
         return 0;
-    return MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_SEQ_CST);
+    return MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_ACQUIRE);
 }
 
 mini_os_uint32_t mini_os_memory_peak(const mini_os_memory_t* pool)
 {
     if (pool == MINI_OS_NULL)
         return 0;
-    return MINI_OS_ATOMIC_LOAD(&pool->peak, MINI_OS_SEQ_CST);
+    return MINI_OS_ATOMIC_LOAD(&pool->peak, MINI_OS_ACQUIRE);
 }
 
 mini_os_err_t mini_os_memory_reset_peak(mini_os_memory_t* pool)
 {
+    mini_os_irq_t lock_state;
+
     if (pool == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
-    MINI_OS_ATOMIC_STORE(&pool->peak, MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_SEQ_CST), MINI_OS_SEQ_CST);
+    lock_state = MINI_OS_MEMORY_LOCK_ENTER(pool);
+    MINI_OS_ATOMIC_STORE(&pool->peak, MINI_OS_ATOMIC_LOAD(&pool->used_count, MINI_OS_RELAXED), MINI_OS_RELEASE);
+    MINI_OS_MEMORY_LOCK_EXIT(pool, lock_state);
     return MINI_OS_OK;
 }
 
@@ -673,7 +910,7 @@ static mini_os_int32_t mini_os_slab_static_free(void* ptr)
 #ifdef CONFIG_OPEN_SLAB
 MINI_OS_CONSTRUCTOR(103) mini_os_err_t mini_os_heap_validate(void)
 {
-    if ((mini_os_size_t)MINI_OS_HEAP_SIZE < ((mini_os_size_t)MINI_OS_SLAB_PAGE_SIZE * MINI_OS_SLAB_PROPORTION))
+    if (MINI_OS_HEAP_SIZE > 0u && (mini_os_size_t)MINI_OS_HEAP_SIZE < ((mini_os_size_t)MINI_OS_SLAB_PAGE_SIZE * MINI_OS_SLAB_PROPORTION))
         return MINI_OS_ERR_NOMEM;
     return MINI_OS_OK;
 }

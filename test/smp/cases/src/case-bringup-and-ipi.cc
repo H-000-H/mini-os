@@ -285,6 +285,7 @@ namespace smp_test::cases
         }
 
         (void)mini_os_event_set(&start_ev, 1u);
+        mini_os_workqueue_poll();
         const bool tx_ok = worker_done.wait_count(kCores, 10000);
         const bool rx_ok = work_done.wait_count(kCores * kWqItemsPerCore, 15000);
         for (std::uint32_t c = 0u; c < kCores; c++)

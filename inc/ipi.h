@@ -42,7 +42,11 @@ struct mini_os_ipi_msg
     void*                  data; /**< Opaque payload pointer */
     mini_os_ipi_msg_t*     next; /**< Intrusive lock-free MPSC queue link */
     mini_os_atomic_uint8_t done; /**< 0 = pending, 1 = processed on target core */
-};
+}
+#if MINI_OS_SMP && (MINI_OS_ARCH == MINI_OS_ARCH_M7) && !MINI_OS_SMP_CACHE_COHERENT
+MINI_OS_ALIGN(32)
+#endif
+;
 
 typedef struct mini_os_ipi_mailbox mini_os_ipi_mailbox_t;
 /** @brief Per-core IPI mailbox combining an atomic coalesce bitmap with a lock-free MPSC payload stack. */

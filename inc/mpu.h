@@ -112,8 +112,14 @@ void mini_os_mpu_window_open_current(const void* base, mini_os_size_t size, mini
 /** @brief Close a dynamic MPU window on the currently running thread. */
 void mini_os_mpu_window_close_current(const void* base, mini_os_size_t size);
 
-/** @brief Controlled syscall gate residing in `.mini_os_syscalls`. */
+/** @brief Controlled syscall trampoline residing in `.mini_os_syscalls` (port.S). */
 mini_os_err_t mini_os_syscall(mini_os_syscall_id_t id, mini_os_uint32_t a0, mini_os_uint32_t a1, mini_os_uint32_t a2, mini_os_uint32_t a3);
+
+/** @brief Privileged C dispatcher called from `mini_os_syscall` trampoline in port.S. */
+mini_os_err_t mini_os_syscall_c(mini_os_syscall_id_t id, mini_os_uint32_t a0, mini_os_uint32_t a1, mini_os_uint32_t a2, mini_os_uint32_t a3);
+
+/** @brief Privileged check invoked by `svc_handler`: returns 1 iff current unprivileged PSP has headroom. */
+mini_os_uint32_t mini_os_mpu_svc_allow(const void* psp);
 
 /** @brief True when running in unprivileged Thread mode (`nPRIV == 1` and not inside an ISR). */
 MINI_OS_STATIC_INLINE mini_os_bool_t mini_os_mpu_is_unprivileged_thread(void)

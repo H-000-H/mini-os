@@ -42,6 +42,8 @@ extern "C"
 #else
 #define MINI_OS_MEMORY_MAX_SEGS 4
 #endif
+
+#define MINI_OS_MEMORY_BINS 23u /**< Segregated freelist bins (bits 0..22 of bin_bitmap) */
 // clang-format off
 typedef struct mini_os_buffer_freelist_config mini_os_buffer_freelist_config_t;
 /**
@@ -71,7 +73,8 @@ struct mini_os_memory
     mini_os_size_t   pool_size;                                 /**< Initial segment size in bytes */
     mini_os_size_t   total_size;                                /**< Sum of all segment sizes */
     mini_os_size_t   free_size;                                 /**< Free bytes on freelist (incl. free headers) */
-    mini_os_list_t            free_list;                        /**< Freelist sentinel */
+    mini_os_uint32_t bin_bitmap;                                /**< Bit i = 1 iff free_bins[i] is non-empty */
+    mini_os_list_t   free_bins[MINI_OS_MEMORY_BINS];            /**< Segregated size-class free block lists */
     struct mini_os_memory_seg segs[MINI_OS_MEMORY_MAX_SEGS];    /**< Registered segments */
     mini_os_uint32_t          seg_count;                        /**< Active segment count */
     mini_os_atomic_uint32_t   used_count;                       /**< Currently allocated blocks */

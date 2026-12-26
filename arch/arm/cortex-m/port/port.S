@@ -25,10 +25,13 @@
     .extern mini_os_yield_trigger
 #if MINI_OS_MPU
     .extern mini_os_mpu_memmanage_c
-    .extern __mini_os_syscalls_start
-    .extern __mini_os_syscalls_end
+    .extern mini_os_mpu_svc_allow
+    .extern mini_os_syscall_c
     .weak   Fault_Handler
 #endif
+    @ Must match minierr.h (not included directly due to C typedefs in redef.h).
+    .equ    MINI_OS_ASM_OK,                 0
+    .equ    MINI_OS_ASM_ERR_INVAL,          -1
     .equ    MINI_OS_EXC_RETURN_THREAD_PSP, 0xFFFFFFFD  @ Return to Thread mode using PSP
     .equ    NVIC_ICSR,                      0xE000ED04
     .equ    NVIC_PENDSVSET,                 (1u<<28)
@@ -164,15 +167,17 @@ pendsv_handler:
     beq     .Lskip_save             @ NULL current thread (first switch from bootstrap): skip save
 
 #if MINI_OS_ARCH == MINI_OS_ARCH_M0
-    @ ARMv6-M 16-bit STMIA/LDMIA only address r0-r7; stage r8-r11 via r4-r7.
-    subs    r0, r0, #32
+    @ ARMv6-M 16-bit STMIA/LDMIA only address r0-r7; write r4-r7 to high slot, r8-r11 to low slot
+    @ so restore_thread_ctx pops [r8-r11, r4-r7] in exact order.
+    subs    r0, r0, #16
     stmia   r0!, {r4-r7}
+    subs    r0, r0, #32
     mov     r4, r8
     mov     r5, r9
     mov     r6, r10
     mov     r7, r11
     stmia   r0!, {r4-r7}
-    subs    r0, r0, #32
+    subs    r0, r0, #16
 #else
     stmdb   r0!, {r4-r11}
 #if MINI_OS_ARCH_HAS_FPU && MINI_OS_USE_FPU
@@ -353,18 +358,45 @@ mini_os_fpu_sync:
     bx      lr
 #endif
 
-@ Set NVIC IRQ priority (r0 = irq, r1 = priority; shifted into top MINI_OS_NVIC_PRIO_BITS bits).
+@ Set NVIC IRQ priority using 32-bit aligned word RMW (ARMv6-M forbids byte writes on NVIC_IPR).
     .global mini_os_nvic_set_priority
     .thumb_func
     .type mini_os_nvic_set_priority, %function
 mini_os_nvic_set_priority:
-    ldr     r2, =NVIC_IPR0
-    add     r2, r0
-    lsls    r1, r1, #(8 - MINI_OS_NVIC_PRIO_BITS) @ s-suffix required for 16-bit M0 encoding
-    strb    r1, [r2]
+#if MINI_OS_ARCH == MINI_OS_ARCH_M0
+    cmp     r0, #32
+#else
+    cmp     r0, #240
+#endif
+    bhs     .Lnvic_inval
+    cmp     r1, #(1 << MINI_OS_NVIC_PRIO_BITS)
+    bhs     .Lnvic_inval
+    push    {r4, lr}
+    lsrs    r2, r0, #2
+    lsls    r2, r2, #2
+    ldr     r3, =NVIC_IPR0
+    adds    r2, r2, r3
+    movs    r3, #3
+    ands    r0, r0, r3
+    lsls    r0, r0, #3
+    lsls    r1, r1, #(8 - MINI_OS_NVIC_PRIO_BITS)
+    movs    r3, #0xFF
+    ands    r1, r1, r3
+    lsls    r1, r1, r0
+    lsls    r3, r3, r0
+    mrs     r4, primask
+    cpsid   i
+    ldr     r0, [r2]
+    bics    r0, r0, r3
+    orrs    r0, r0, r1
+    str     r0, [r2]
+    msr     primask, r4
     dsb
     isb
     movs    r0, #0
+    pop     {r4, pc}
+.Lnvic_inval:
+    ldr     r0, =MINI_OS_ASM_ERR_INVAL
     bx      lr
 
     .global mini_os_psp_set
@@ -416,9 +448,39 @@ mini_os_port_in_isr:
 mini_os_svc_raise_privilege:
     svc     #MINI_OS_SVC_RAISE_PRIVILEGE
     bx      lr
+
+    @ Controlled syscall trampoline residing in `.mini_os_syscalls`.
+    @ Elevates at exact stacked PC (`mini_os_svc_gate_ret_pc`), invokes `mini_os_syscall_c`,
+    @ and drops unconditionally back to `CONTROL.nPRIV = 1` before popping caller LR/PC.
+    .section .mini_os_syscalls, "ax", %progbits
+    .align  2
+    .global mini_os_syscall
+    .thumb_func
+    .type mini_os_syscall, %function
+mini_os_syscall:
+    mrs     r12, control
+    tst     r12, #1
+    bne     .Lsys_unpriv
+    b       mini_os_syscall_c
+.Lsys_unpriv:
+    push    {r4, lr}
+    ldr     r4, [sp, #8]
+    sub     sp, sp, #8
+    str     r4, [sp, #0]
+    svc     #MINI_OS_SVC_RAISE_PRIVILEGE
+    .global mini_os_svc_gate_ret_pc
+mini_os_svc_gate_ret_pc:
+    bl      mini_os_syscall_c
+    add     sp, sp, #8
+    movs    r3, #MINI_OS_CONTROL_REGISTER_PSP_USER
+    msr     control, r3
+    isb
+    pop     {r4, pc}
+    .size   mini_os_syscall, . - mini_os_syscall
+    .text
 #endif
 
-@ SVC entry: fast-path privilege elevation for validated .mini_os_syscalls callers;
+@ SVC entry: fast-path privilege elevation ONLY at exact `mini_os_svc_gate_ret_pc` on valid PSP;
 @ falls back to g_svc_cb / mini_os_svc_dispatch for custom SVC numbers.
     .global svc_handler
     .thumb_func
@@ -440,17 +502,22 @@ svc_handler:
 .Lsvc_done:
 #if MINI_OS_MPU
     ldr     r1, [r0, #24]           @ stacked PC
-    ldrb    r1, [r1, #-2]           @ Thumb SVC imm8 byte
-    cmp     r1, #MINI_OS_SVC_RAISE_PRIVILEGE
+    ldrb    r2, [r1, #-2]           @ Thumb SVC imm8 byte
+    cmp     r2, #MINI_OS_SVC_RAISE_PRIVILEGE
     bne     .Lsvc_slow
-    ldr     r1, [r0, #20]           @ stacked LR (caller of mini_os_svc_raise_privilege)
+    tst     lr, #4                  @ Require Thread PSP origin
+    beq     .Lsvc_deny
     bic     r1, r1, #1
-    ldr     r2, =__mini_os_syscalls_start
+    ldr     r2, =mini_os_svc_gate_ret_pc
+    bic     r2, r2, #1
     cmp     r1, r2
-    blo     .Lsvc_deny
-    ldr     r2, =__mini_os_syscalls_end
-    cmp     r1, r2
-    bhs     .Lsvc_deny
+    bne     .Lsvc_deny
+    push    {r0, lr}
+    bl      mini_os_mpu_svc_allow
+    mov     r1, r0
+    pop     {r0, lr}
+    cmp     r1, #0
+    beq     .Lsvc_deny
     movs    r1, #MINI_OS_CONTROL_REGISTER_PSP_PRIVILEGE
     msr     control, r1
     isb
@@ -508,9 +575,6 @@ memmanage_handler:
     .equ    SCB_DCCIMVAC,         0xE000EF70  @ D-cache clean + invalidate by MVA to PoC
     .equ    SCB_DCCISW,           0xE000EF74  @ D-cache clean + invalidate by set/way
     .equ    MINI_OS_CACHE_LINE_BYTES, 32
-    @ Must match minierr.h (not included directly due to C typedefs in redef.h).
-    .equ    MINI_OS_ASM_OK,        0
-    .equ    MINI_OS_ASM_ERR_INVAL, -1
 
     .global mini_os_icache_enable
     .thumb_func

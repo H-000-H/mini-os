@@ -21,15 +21,63 @@
 
 #if MINI_OS_EVENT
 
+/* Clear registered bitmap and per-bit waiter reference counts. Caller holds IRQ lock (or init). */
+static void mini_os_event_bits_zero(mini_os_event_t* event)
+{
+    mini_os_uint32_t i;
+
+    event->registered_bits = 0u;
+    for (i = 0u; i < 32u; i++)
+        event->bit_refs[i] = 0u;
+}
+
+/* Fold a parking thread's mask into per-bit counts and registered_bits. Caller holds wait lock. */
+static void mini_os_event_reg_add(mini_os_event_t* event, mini_os_uint32_t mask)
+{
+    mini_os_uint32_t rem = mask;
+
+    event->registered_bits |= mask;
+    while (rem != 0u)
+    {
+        mini_os_uint32_t bit = (mini_os_uint32_t)MINI_OS_CTZ(rem);
+
+        if (event->bit_refs[bit] < MINI_OS_UINT16_MAX)
+            event->bit_refs[bit]++;
+        rem &= rem - 1u;
+    }
+}
+
+/* Unregister an unparked thread's mask in O(popcount(mask)), auto-zeroing when wait_list empties. Caller holds wait lock. */
+static void mini_os_event_reg_remove(mini_os_event_t* event, mini_os_uint32_t mask)
+{
+    mini_os_uint32_t rem = mask;
+
+    while (rem != 0u)
+    {
+        mini_os_uint32_t bit = (mini_os_uint32_t)MINI_OS_CTZ(rem);
+
+        if (event->bit_refs[bit] > 0u)
+        {
+            event->bit_refs[bit]--;
+            if (event->bit_refs[bit] == 0u)
+                event->registered_bits &= ~(1u << bit);
+        }
+        rem &= rem - 1u;
+    }
+    if (mini_os_list_is_empty(&event->wait_list) != MINI_OS_FALSE)
+        mini_os_event_bits_zero(event);
+}
+
 static mini_os_err_t mini_os_event_init(mini_os_event_t* event, mini_os_uint32_t bits, mini_os_event_type_t type, mini_os_bool_t heap_owned)
 {
     if (event == MINI_OS_NULL)
         return MINI_OS_ERR_INVAL;
 
     event->event = bits;
-    event->registered_bits = 0u;
+    mini_os_event_bits_zero(event);
     mini_os_list_init(&event->wait_list);
     mini_os_obj_init(&event->obj, heap_owned);
+    mini_os_obj_set_magic(&event->obj, MINI_OS_OBJ_MAGIC_EVENT);
     event->type = (mini_os_uint8_t)type;
     event->is_auto_clear = MINI_OS_TRUE;
     return MINI_OS_OK;
@@ -54,17 +102,6 @@ mini_os_event_t* mini_os_event_create_static(mini_os_event_t* event, mini_os_uin
     if (mini_os_event_init(event, bits, type, MINI_OS_FALSE) != MINI_OS_OK)
         return MINI_OS_NULL;
     return event;
-}
-
-/* Recompute the record bitmap from the masks of the threads still parked. Caller holds IRQ lock. */
-static void mini_os_event_rebuild_registered(mini_os_event_t* event)
-{
-    mini_os_uint32_t bits = 0u;
-    mini_os_list_t*  node;
-
-    for (node = event->wait_list.next; node != &event->wait_list; node = node->next)
-        bits |= mini_os_container_of(node, mini_os_thread_t, wait_node)->wait_mask;
-    event->registered_bits = bits;
 }
 
 /* Shared heap/static teardown. Refuses in-flight users or parked waiters unless kill is armed. */
@@ -93,7 +130,7 @@ static mini_os_err_t mini_os_event_delete_common(mini_os_event_t* event, mini_os
         wake_code = (mini_os_obj_kill_error(&event->obj) == MINI_OS_ERR_DEAD) ? MINI_OS_SYNC_WAKE_DEAD : MINI_OS_SYNC_WAKE_TIMEOUT;
         killed = mini_os_sync_kill_wait_list(&event->obj, &event->wait_list, is_static, wake_code);
     }
-    event->registered_bits = 0u;
+    mini_os_event_bits_zero(event);
     (void)mini_os_obj_request_destroy(&event->obj, event, sizeof(mini_os_event_t));
     mini_os_wait_lock_exit(&event->obj, irq);
 
@@ -113,35 +150,53 @@ mini_os_err_t mini_os_event_enable_kill(mini_os_event_t* event)
     return mini_os_obj_enable_kill_checked(&event->obj, MINI_OS_TRUE, MINI_OS_FALSE);
 }
 
-/* Test whether current bits satisfy mask under WHOLE or OR mode. */
-static mini_os_bool_t mini_os_event_satisfied(const mini_os_event_t* event, mini_os_uint32_t mask)
+/* Test whether active bits satisfy mask under WHOLE or OR mode. */
+static mini_os_bool_t mini_os_event_bits_satisfied(mini_os_uint8_t type, mini_os_uint32_t active, mini_os_uint32_t mask)
 {
-    if (event->type == (mini_os_uint8_t)MINI_OS_EVENT_WHOLE_TYPE)
-        return ((event->event & mask) == mask) ? MINI_OS_TRUE : MINI_OS_FALSE;
-    return ((event->event & mask) != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    if (type == (mini_os_uint8_t)MINI_OS_EVENT_WHOLE_TYPE)
+        return ((active & mask) == mask) ? MINI_OS_TRUE : MINI_OS_FALSE;
+    return ((active & mask) != 0u) ? MINI_OS_TRUE : MINI_OS_FALSE;
 }
 
-/* Wake every waiter whose mask is satisfied. Bits are not cleared here; each woken waiter
- * re-checks and consumes in wait(), re-parking if a peer consumed them first. The record
- * bitmap lets an unmatched producer skip the scan in O(1). Caller holds IRQ lock. */
+/* Test whether current event bits satisfy mask under WHOLE or OR mode. */
+static mini_os_bool_t mini_os_event_satisfied(const mini_os_event_t* event, mini_os_uint32_t mask)
+{
+    return mini_os_event_bits_satisfied(event->type, event->event, mask);
+}
+
+/* Wake satisfied waiters. Bits stay latched until wait() consumes them, while AUTO_CLEAR tracks
+ * remaining unallocated bits locally in avail to avoid waking redundant waiters (anti-herd).
+ * Caller holds wait lock. */
 static mini_os_bool_t mini_os_event_wake_satisfied(mini_os_event_t* event)
 {
     mini_os_list_t*   node;
     mini_os_list_t*   next;
     mini_os_thread_t* thread;
+    mini_os_uint32_t  avail = event->event;
     mini_os_bool_t    woken = MINI_OS_FALSE;
 
-    if ((event->event & event->registered_bits) == 0u)
+    if ((avail & event->registered_bits) == 0u)
         return MINI_OS_FALSE;
 
     for (node = event->wait_list.next; node != &event->wait_list; node = next)
     {
+        mini_os_uint32_t wmask;
+
         next = node->next;
         thread = mini_os_container_of(node, mini_os_thread_t, wait_node);
-        if (mini_os_event_satisfied(event, thread->wait_mask) == MINI_OS_FALSE)
+        wmask = thread->wait_mask;
+        if (mini_os_event_bits_satisfied(event->type, avail, wmask) == MINI_OS_FALSE)
             continue;
+        thread->wait_mask = 0u;
         mini_os_sync_wake_thread(thread, MINI_OS_TRUE);
+        mini_os_event_reg_remove(event, wmask);
         woken = MINI_OS_TRUE;
+        if (event->is_auto_clear != MINI_OS_FALSE)
+        {
+            avail &= ~wmask;
+            if (avail == 0u)
+                break;
+        }
     }
     return woken;
 }
@@ -284,7 +339,6 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
 {
     mini_os_uint32_t  deadline = 0;
     mini_os_thread_t* self;
-    mini_os_bool_t    parked = MINI_OS_FALSE;
     mini_os_bool_t    ref_held = MINI_OS_TRUE;
     mini_os_err_t     err;
 
@@ -342,10 +396,8 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
         }
         /* Fold this taker's mask into the record bitmap right before parking, inside the same
          * critical section, so producers can never observe a parked taker without its mask.
-         * Park atomically under IRQ lock; recompute remaining ticks on retry to keep the
+         * Park atomically under wait lock; recompute remaining ticks on retry to keep the
          * overall deadline exact when another waiter consumed the bits first. */
-        event->registered_bits |= mask;
-        parked = MINI_OS_TRUE;
         {
             mini_os_tick_t wait_ticks;
 
@@ -355,6 +407,7 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
                 err = MINI_OS_ERR_TIMEOUT;
                 break;
             }
+            mini_os_event_reg_add(event, mask);
             err = mini_os_sync_wait_park_ex(&event->wait_list, mask, wait_ticks, irq, &event->obj, event, MINI_OS_NULL, sizeof(mini_os_event_t), &ref_held);
 #if MINI_OS_PERMISSION
             if (ref_held != MINI_OS_FALSE && mini_os_permission_check_current(&event->obj, MINI_OS_PERM_READ) != MINI_OS_OK)
@@ -374,13 +427,14 @@ mini_os_err_t mini_os_event_wait(mini_os_event_t* event, mini_os_uint32_t mask, 
             self->wait_mask = 0u;
         return err;
     }
-    if (parked != MINI_OS_FALSE)
+    if (self != MINI_OS_NULL && self->wait_mask != 0u)
     {
-        mini_os_irq_t irq = mini_os_wait_lock_enter(&event->obj);
+        mini_os_irq_t    irq = mini_os_wait_lock_enter(&event->obj);
+        mini_os_uint32_t leftover = self->wait_mask;
 
         self->wait_mask = 0u;
-        if (err != MINI_OS_ERR_DEAD && mini_os_obj_is_destroyed(&event->obj) == MINI_OS_FALSE)
-            mini_os_event_rebuild_registered(event);
+        if (leftover != 0u && err != MINI_OS_ERR_DEAD && mini_os_obj_is_destroyed(&event->obj) == MINI_OS_FALSE)
+            mini_os_event_reg_remove(event, leftover);
         mini_os_wait_lock_exit(&event->obj, irq);
     }
     mini_os_obj_release(&event->obj, event, sizeof(mini_os_event_t));

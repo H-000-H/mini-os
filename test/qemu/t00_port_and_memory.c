@@ -199,9 +199,10 @@ static void test_global_heap(void)
     int             zero_ok = 1, n = 0, reuse = 0, corrupt = 0;
     uint32_t        seed = 0x12345678u;
 
-    CHECK("malloc(0) and calloc overflow return NULL",
-          mini_os_malloc(0U) == NULL && mini_os_calloc(0U, 8U) == NULL &&
-              mini_os_calloc((size_t)-1, 2U) == NULL);
+    CHECK("malloc(0), SIZE_MAX wrap, and calloc overflow return NULL",
+          mini_os_malloc(0U) == NULL && mini_os_malloc((size_t)-1) == NULL &&
+              mini_os_malloc_aligned(16U, (size_t)-1) == NULL &&
+              mini_os_calloc(0U, 8U) == NULL && mini_os_calloc((size_t)-1, 2U) == NULL);
     CHECK("free(NULL) returns INVAL", mini_os_free(NULL) == MINI_OS_ERR_INVAL);
 
     z = (uint8_t*)mini_os_calloc(16U, 4U);
@@ -303,6 +304,20 @@ static void test_memory_pool(void)
     p3 = mini_os_memory_alloc(&s_pool, 900U);
     CHECK("pool expanded segment usable", p3 != NULL);
     (void)mini_os_memory_free(&s_pool, p3);
+    CHECK("pool expand rejects overlap",
+          mini_os_memory_expand(&s_pool, s_buf + 64U, 256U) == MINI_OS_ERR_INVAL);
+    {
+        void* p_lead = mini_os_memory_alloc(&s_pool, 24U);
+        void* p_keep = mini_os_memory_alloc(&s_pool, 32U);
+        void* p_al16;
+
+        (void)mini_os_memory_free(&s_pool, p_lead);
+        p_al16 = mini_os_memory_alloc_aligned(&s_pool, 16U, 32U);
+        CHECK("pool alloc_aligned skips small prefix without underflow",
+              p_al16 != NULL && (((uintptr_t)p_al16 & 15u) == 0u) &&
+                  mini_os_memory_free(&s_pool, p_al16) == MINI_OS_OK &&
+                  mini_os_memory_free(&s_pool, p_keep) == MINI_OS_OK);
+    }
     CHECK("pool deinit", mini_os_memory_deinit(&s_pool) == MINI_OS_OK && mini_os_memory_used(&s_pool) == 0U);
 }
 

@@ -558,6 +558,7 @@ MINI_OS_STATIC_INLINE void mini_os_set_name(char* dst, const char* name, mini_os
 #define mini_os_boolify(val) (!!(val))
 
 /* Cortex-M SCB / SysTick registers */
+#define MINI_OS_SCB_SHPR3 (*(volatile mini_os_uint32_t*)0xE000ED20u) /**< System Handler Priority Register 3 (32-bit word access; ARMv6-M forbids byte writes) */
 #define MINI_OS_PENDSV_IRQ *(volatile mini_os_uint8_t*)0xE000ED22      /**< PendSV priority byte (SHPR3) */
 #define MINI_OS_SYSTICK_IRQ *(volatile mini_os_uint8_t*)0xE000ED23     /**< SysTick priority byte (SHPR3) */
 #define MINI_OS_SYSTICK_CTRL *(volatile mini_os_uint32_t*)0xE000E010

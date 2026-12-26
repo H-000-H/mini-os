@@ -35,8 +35,10 @@ extern char __mini_os_heap_end[];
 
 #ifdef CONFIG_MINI_OS_SLAB_PAGE_MAX
 #define MINI_OS_SLAB_PAGE_MAX CONFIG_MINI_OS_SLAB_PAGE_MAX
+#elif defined(CONFIG_MINI_OS_SLAB_512)
+#define MINI_OS_SLAB_PAGE_MAX 6
 #else
-#define MINI_OS_SLAB_PAGE_MAX 4
+#define MINI_OS_SLAB_PAGE_MAX 5
 #endif
 
 #ifdef CONFIG_MINI_OS_SLAB_PROPORTION

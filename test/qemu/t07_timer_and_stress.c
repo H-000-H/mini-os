@@ -7,7 +7,8 @@ static volatile int     s_soft_hits;
 static volatile int     s_soft_in_thread_ctx;
 static mini_os_timer_t* s_sib_stop;
 static mini_os_timer_t* s_sib_del;
-static volatile int     s_sib_a_hits, s_sib_b_hits, s_sib_c_hits;
+static mini_os_timer_t* s_self_del;
+static volatile int     s_sib_a_hits, s_sib_b_hits, s_sib_c_hits, s_self_del_hits;
 
 static void hard_cb(void* arg) { s_hard_hits += (int)(intptr_t)arg; }
 
@@ -33,6 +34,14 @@ static void reentrant_cb_a(void* p)
 
 static void reentrant_cb_b(void* p) { (void)p; s_sib_b_hits++; }
 static void reentrant_cb_c(void* p) { (void)p; s_sib_c_hits++; }
+
+static void self_delete_cb(void* p)
+{
+    (void)p;
+    s_self_del_hits++;
+    (void)mini_os_timer_delete(s_self_del);
+    s_self_del = NULL;
+}
 
 static void test_timers(void)
 {
@@ -98,6 +107,13 @@ static void test_timers(void)
           s_sib_a_hits == 1 && s_sib_b_hits == 0 && s_sib_c_hits == 0);
     (void)mini_os_timer_delete(ta);
     (void)mini_os_timer_delete(s_sib_stop);
+
+    s_self_del_hits = 0;
+    s_self_del = mini_os_timer_create("sdel", self_delete_cb, NULL, 2U,
+                                      MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    (void)mini_os_timer_start(s_self_del);
+    (void)mini_os_thread_delay_ms(6U);
+    CHECK("HARD callback self-delete defers destroy cleanly", s_self_del_hits == 1 && s_self_del == NULL);
 }
 
 #if MINI_OS_TICK_WHEEL_OPT
@@ -201,6 +217,32 @@ static void test_timer_wheel_opt(void)
     (void)mini_os_timer_delete(t_anchor);
     (void)mini_os_timer_delete(t_c1);
     (void)mini_os_timer_delete_static(t_c2);
+
+    /* 4b. COALESCE across 32-bit g_global_tick 0xFFFFFFFF -> 0 wrap boundary */
+    {
+        extern uint32_t  g_global_tick;
+        uint32_t         saved_tick;
+        mini_os_timer_t* t_w_anch = mini_os_timer_create("wa", soft_cb, NULL, 8U,
+                                                         MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_SOFT);
+        mini_os_timer_t* t_w_coal = mini_os_timer_create_coalesce("wc", soft_cb, NULL, 4U, 4U, 6U, MINI_OS_TIMER_FLAG_ONE_SHOT);
+        mini_os_irq_t    irq = mini_os_irq_save();
+        mini_os_bool_t   snapped;
+
+        saved_tick = g_global_tick;
+        g_global_tick = 0xFFFFFFFCu;
+        (void)mini_os_timer_start(t_w_anch);
+        (void)mini_os_timer_start(t_w_coal);
+        snapped = (mini_os_bool_t)(t_w_coal->expire_tick == t_w_anch->expire_tick &&
+                                   t_w_coal->wheel_slot == t_w_anch->wheel_slot &&
+                                   t_w_coal->expire_tick == 4u);
+        (void)mini_os_timer_stop(t_w_anch);
+        (void)mini_os_timer_stop(t_w_coal);
+        g_global_tick = saved_tick;
+        mini_os_irq_restore(irq);
+        CHECK("COALESCE snaps soft timer across 32-bit wrap boundary", snapped == MINI_OS_TRUE);
+        (void)mini_os_timer_delete(t_w_anch);
+        (void)mini_os_timer_delete(t_w_coal);
+    }
 
     /* 5. Tickless nearest_expire cache + bitmap lazy rebuild + multi-revolution step */
     s_hard_hits = 0;

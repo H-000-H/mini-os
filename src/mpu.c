@@ -123,6 +123,7 @@ mini_os_err_t mini_os_mpu_encode_region(const void* base, mini_os_size_t size, m
 static void mini_os_mpu_write_hw_slot(mini_os_uint32_t slot, mini_os_uint32_t rbar, mini_os_uint32_t rasr)
 {
     MINI_OS_MPU_RNR = slot;
+    MINI_OS_MPU_RASR = 0u;
     MINI_OS_MPU_RBAR = rbar;
     MINI_OS_MPU_RASR = rasr;
 }
@@ -371,7 +372,7 @@ static mini_os_bool_t mini_os_range_contains(const void* region_base, mini_os_si
     mini_os_size_t p_start = (mini_os_size_t)ptr;
     mini_os_size_t p_end = p_start + len;
 
-    if (p_end < p_start || r_end < r_start)
+    if (len == 0u || region_size == 0u || p_end < p_start || r_end < r_start)
         return MINI_OS_FALSE;
     return (p_start >= r_start && p_end <= r_end) ? MINI_OS_TRUE : MINI_OS_FALSE;
 }
@@ -380,7 +381,7 @@ mini_os_bool_t mini_os_mpu_ptr_accessible(const struct mini_os_thread* thread, c
 {
     mini_os_uint32_t i;
 
-    if (thread == MINI_OS_NULL || ptr == MINI_OS_NULL)
+    if (thread == MINI_OS_NULL || ptr == MINI_OS_NULL || size == 0u)
         return MINI_OS_FALSE;
     if (thread->is_unprivileged == MINI_OS_FALSE)
         return MINI_OS_TRUE;
@@ -389,8 +390,9 @@ mini_os_bool_t mini_os_mpu_ptr_accessible(const struct mini_os_thread* thread, c
     if (mini_os_range_contains(thread->stack_addr, thread->stack_size, ptr, size) != MINI_OS_FALSE)
         return MINI_OS_TRUE;
 
-    /* 2. Flash .rodata is always RO (never writable) */
-    if (write == MINI_OS_FALSE && (mini_os_size_t)ptr < 0x20000000u && ((mini_os_size_t)ptr + size) <= 0x20000000u)
+    /* 2. Flash .rodata / code window is always RO (never writable) */
+    if (write == MINI_OS_FALSE &&
+        mini_os_range_contains((const void*)(mini_os_size_t)MINI_OS_MPU_FLASH_BASE, (mini_os_size_t)MINI_OS_MPU_FLASH_SIZE, ptr, size) != MINI_OS_FALSE)
         return MINI_OS_TRUE;
 
     /* 3. Optional shared Region 1 */
@@ -412,6 +414,20 @@ mini_os_bool_t mini_os_mpu_ptr_accessible(const struct mini_os_thread* thread, c
     return MINI_OS_FALSE;
 }
 
+mini_os_uint32_t mini_os_mpu_svc_allow(const void* psp)
+{
+    const mini_os_thread_t* self = mini_os_thread_get_current();
+    mini_os_size_t          sp = (mini_os_size_t)psp;
+    mini_os_size_t          base;
+    mini_os_size_t          top;
+
+    if (self == MINI_OS_NULL || self->is_unprivileged == MINI_OS_FALSE || self->stack_addr == MINI_OS_NULL || self->stack_size < 160u)
+        return 0u;
+    base = (mini_os_size_t)self->stack_addr + 128u;
+    top = (mini_os_size_t)self->stack_addr + self->stack_size;
+    return (sp >= base && sp <= top - 32u) ? 1u : 0u;
+}
+
 mini_os_uint32_t mini_os_mpu_memmanage_c(mini_os_uint32_t* frame, mini_os_uint32_t exc_return)
 {
     mini_os_thread_t*        current = mini_os_thread_get_current();
@@ -422,8 +438,8 @@ mini_os_uint32_t mini_os_mpu_memmanage_c(mini_os_uint32_t* frame, mini_os_uint32
     mini_os_mpu_fault_hook_t hook;
     void*                    ctx;
 
-    /* Only isolate faults originating from an unprivileged Thread/PSP execution. */
-    if (current == MINI_OS_NULL || current->is_unprivileged == MINI_OS_FALSE || (exc_return & 0x4u) == 0u)
+    /* Only isolate faults originating from genuinely unprivileged Thread/PSP execution. */
+    if (current == MINI_OS_NULL || current->is_unprivileged == MINI_OS_FALSE || (exc_return & 0x4u) == 0u || (mini_os_control_get() & 1u) == 0u)
         return 0u;
 
     /* Clear sticky MMFSR fault bits (write-1-to-clear). */
@@ -437,36 +453,44 @@ mini_os_uint32_t mini_os_mpu_memmanage_c(mini_os_uint32_t* frame, mini_os_uint32
     return 1u;
 }
 
-/* Reject forged kernel handles placed in user-accessible memory or outside SRAM. */
-static mini_os_bool_t mini_os_mpu_obj_valid(const mini_os_thread_t* self, const void* obj_ptr, mini_os_size_t obj_size)
+/* Reject forged, misaligned, type-mismatched, or user-accessible kernel handles. */
+static mini_os_bool_t mini_os_mpu_sram_kernel_ptr(const mini_os_thread_t* self, const void* ptr, mini_os_size_t size)
 {
-    mini_os_size_t start = (mini_os_size_t)obj_ptr;
-    mini_os_size_t end = start + obj_size;
+    mini_os_size_t start = (mini_os_size_t)ptr;
+    mini_os_size_t end = start + size;
 
-    if (obj_ptr == MINI_OS_NULL || obj_size == 0u || end < start)
+    if (ptr == MINI_OS_NULL || size == 0u || (start & 3u) != 0u || end < start)
         return MINI_OS_FALSE;
-    /* Kernel objects must reside in SRAM (0x20000000..0x3FFFFFFF), never in Flash or PPB/MMIO. */
     if (start < 0x20000000u || end > 0x40000000u)
         return MINI_OS_FALSE;
-    if (self != MINI_OS_NULL && self->is_unprivileged != MINI_OS_FALSE && mini_os_mpu_ptr_accessible(self, obj_ptr, obj_size, MINI_OS_FALSE) != MINI_OS_FALSE)
+    if (self != MINI_OS_NULL && self->is_unprivileged != MINI_OS_FALSE && mini_os_mpu_ptr_accessible(self, ptr, size, MINI_OS_FALSE) != MINI_OS_FALSE)
         return MINI_OS_FALSE;
     return MINI_OS_TRUE;
 }
 
-/* Controlled SVC privilege gate placed in `.mini_os_syscalls`.
- * svc_handler verifies stacked LR falls inside [__mini_os_syscalls_start, __mini_os_syscalls_end)
- * before clearing CONTROL.nPRIV; this function validates handles/user pointers and drops privilege on return. */
-__attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_syscall(mini_os_syscall_id_t id, mini_os_uint32_t a0, mini_os_uint32_t a1, mini_os_uint32_t a2, mini_os_uint32_t a3)
+static mini_os_bool_t mini_os_mpu_obj_valid(const mini_os_thread_t* self, const void* ptr, mini_os_size_t size, const mini_os_obj_t* obj, mini_os_uint32_t expected_magic)
 {
-    mini_os_uint32_t  was_unpriv = 0u;
-    mini_os_thread_t* self;
+    if (mini_os_mpu_sram_kernel_ptr(self, ptr, size) == MINI_OS_FALSE)
+        return MINI_OS_FALSE;
+    if (obj == MINI_OS_NULL || obj->obj_magic != expected_magic)
+        return MINI_OS_FALSE;
+    return MINI_OS_TRUE;
+}
+
+static mini_os_bool_t mini_os_mpu_thread_valid(const mini_os_thread_t* self, const mini_os_thread_t* target)
+{
+    if (mini_os_mpu_sram_kernel_ptr(self, target, sizeof(mini_os_thread_t)) == MINI_OS_FALSE)
+        return MINI_OS_FALSE;
+    if (target->thread_magic != MINI_OS_THREAD_MAGIC || target->state == MINI_OS_THREAD_STATE_INVALID)
+        return MINI_OS_FALSE;
+    return MINI_OS_TRUE;
+}
+
+/* Privileged C dispatcher entered ONLY from `mini_os_syscall` trampoline in port.S (which drops nPRIV on exit). */
+mini_os_err_t mini_os_syscall_c(mini_os_syscall_id_t id, mini_os_uint32_t a0, mini_os_uint32_t a1, mini_os_uint32_t a2, mini_os_uint32_t a3)
+{
+    mini_os_thread_t* self = mini_os_thread_get_current();
     mini_os_err_t     ret = MINI_OS_ERR_INVAL;
-
-    was_unpriv = mini_os_control_get() & 1u;
-    if (was_unpriv != 0u)
-        mini_os_svc_raise_privilege();
-
-    self = mini_os_thread_get_current();
 
     switch (id)
     {
@@ -486,7 +510,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     {
         mini_os_semaphore_t* s = (mini_os_semaphore_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_obj_valid(self, s, sizeof(mini_os_semaphore_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, s, sizeof(mini_os_semaphore_t), &s->obj, MINI_OS_OBJ_MAGIC_SEM) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_semaphore_take(s, (mini_os_tick_t)a1);
@@ -496,7 +520,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     {
         mini_os_semaphore_t* s = (mini_os_semaphore_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_obj_valid(self, s, sizeof(mini_os_semaphore_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, s, sizeof(mini_os_semaphore_t), &s->obj, MINI_OS_OBJ_MAGIC_SEM) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_semaphore_give(s);
@@ -506,7 +530,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     {
         mini_os_mutex_t* m = (mini_os_mutex_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mutex_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mutex_t), &m->obj, MINI_OS_OBJ_MAGIC_MUTEX) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_mutex_lock(m, (mini_os_tick_t)a1);
@@ -516,7 +540,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     {
         mini_os_mutex_t* m = (mini_os_mutex_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mutex_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mutex_t), &m->obj, MINI_OS_OBJ_MAGIC_MUTEX) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_mutex_unlock(m);
@@ -527,7 +551,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_queue_t* q = (mini_os_queue_t*)(mini_os_size_t)a0;
         const void*      msg = (const void*)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_obj_valid(self, q, sizeof(mini_os_queue_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, q, sizeof(mini_os_queue_t), &q->obj, MINI_OS_OBJ_MAGIC_QUEUE) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_queue_send(q, msg, (mini_os_tick_t)a2);
@@ -538,7 +562,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_queue_t* q = (mini_os_queue_t*)(mini_os_size_t)a0;
         void*            msg = (void*)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_obj_valid(self, q, sizeof(mini_os_queue_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, q, sizeof(mini_os_queue_t), &q->obj, MINI_OS_OBJ_MAGIC_QUEUE) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, msg, q->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_queue_receive(q, msg, (mini_os_tick_t)a2);
@@ -549,7 +573,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     {
         mini_os_event_t* e = (mini_os_event_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_obj_valid(self, e, sizeof(mini_os_event_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, e, sizeof(mini_os_event_t), &e->obj, MINI_OS_OBJ_MAGIC_EVENT) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_event_set(e, a1);
@@ -560,7 +584,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_event_t*  e = (mini_os_event_t*)(mini_os_size_t)a0;
         mini_os_uint32_t* out = (mini_os_uint32_t*)(mini_os_size_t)a3;
 
-        if (mini_os_mpu_obj_valid(self, e, sizeof(mini_os_event_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, sizeof(mini_os_uint32_t), MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, e, sizeof(mini_os_event_t), &e->obj, MINI_OS_OBJ_MAGIC_EVENT) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, sizeof(mini_os_uint32_t), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_event_wait(e, a1, (mini_os_tick_t)a2, out);
@@ -572,7 +596,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_topic_t* t = (mini_os_topic_t*)(mini_os_size_t)a0;
         const void*      data = (const void*)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, data, t->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t), &t->obj, MINI_OS_OBJ_MAGIC_TOPIC) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, data, t->msg_size, MINI_OS_FALSE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_topic_publish(t, data);
@@ -583,7 +607,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_topic_t* t = (mini_os_topic_t*)(mini_os_size_t)a0;
         void*            out = (void*)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t), &t->obj, MINI_OS_OBJ_MAGIC_TOPIC) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_topic_read(t, out, (mini_os_tick_t)a2);
@@ -594,7 +618,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_topic_t* t = (mini_os_topic_t*)(mini_os_size_t)a0;
         void*            out = (void*)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, t, sizeof(mini_os_topic_t), &t->obj, MINI_OS_OBJ_MAGIC_TOPIC) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out, t->msg_size, MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_topic_peek(t, out);
@@ -605,7 +629,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
         void**          out_buf = (void**)(mini_os_size_t)a1;
 
-        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out_buf, sizeof(void*), MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t), &m->obj, MINI_OS_OBJ_MAGIC_MBOX) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out_buf, sizeof(void*), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_mbox_acquire_send(m, out_buf, (mini_os_tick_t)a2);
@@ -613,12 +637,15 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     }
     case MINI_OS_SYS_MBOX_POST:
     {
-        mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
+        mini_os_mbox_t*   m = (mini_os_mbox_t*)(mini_os_size_t)a0;
+        mini_os_thread_t* tgt = (mini_os_thread_t*)(mini_os_size_t)a2;
 
-        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t), &m->obj, MINI_OS_OBJ_MAGIC_MBOX) == MINI_OS_FALSE)
+            ret = MINI_OS_ERR_PERM;
+        else if (tgt != MINI_OS_NULL && mini_os_mpu_thread_valid(self, tgt) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
-            ret = mini_os_mbox_post(m, (mini_os_size_t)a1, (mini_os_thread_t*)(mini_os_size_t)a2);
+            ret = mini_os_mbox_post(m, (mini_os_size_t)a1, tgt);
         break;
     }
     case MINI_OS_SYS_MBOX_CLAIM:
@@ -627,7 +654,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         const void**    out_buf = (const void**)(mini_os_size_t)a1;
         mini_os_size_t* out_len = (mini_os_size_t*)(mini_os_size_t)a2;
 
-        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out_buf, sizeof(const void*), MINI_OS_TRUE) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t), &m->obj, MINI_OS_OBJ_MAGIC_MBOX) == MINI_OS_FALSE || mini_os_mpu_ptr_accessible(self, out_buf, sizeof(const void*), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else if (out_len != MINI_OS_NULL && mini_os_mpu_ptr_accessible(self, out_len, sizeof(mini_os_size_t), MINI_OS_TRUE) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
@@ -639,7 +666,7 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
     {
         mini_os_mbox_t* m = (mini_os_mbox_t*)(mini_os_size_t)a0;
 
-        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t)) == MINI_OS_FALSE)
+        if (mini_os_mpu_obj_valid(self, m, sizeof(mini_os_mbox_t), &m->obj, MINI_OS_OBJ_MAGIC_MBOX) == MINI_OS_FALSE)
             ret = MINI_OS_ERR_PERM;
         else
             ret = mini_os_mbox_release(m);
@@ -650,8 +677,6 @@ __attribute__((section(".mini_os_syscalls"), noinline)) mini_os_err_t mini_os_sy
         break;
     }
 
-    if (was_unpriv != 0u)
-        mini_os_set_control(MINI_OS_CONTROL_REGISTER_PSP_USER);
     return ret;
 }
 

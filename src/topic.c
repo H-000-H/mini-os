@@ -71,6 +71,7 @@ static mini_os_err_t mini_os_topic_init(mini_os_topic_t* topic, const char* name
     topic->public_cursor = 0u;
     MINI_OS_MEMSET(topic->digest, 0, sizeof(topic->digest));
     mini_os_obj_init(&topic->obj, heap_owned);
+    mini_os_obj_set_magic(&topic->obj, MINI_OS_OBJ_MAGIC_TOPIC);
     topic->verify_mode = (mini_os_uint8_t)verify_mode;
     topic->digest_valid = MINI_OS_FALSE;
     topic->corrupted = MINI_OS_FALSE;
@@ -307,9 +308,6 @@ static mini_os_err_t mini_os_topic_read_common(mini_os_topic_t* topic, void* out
     if (mini_os_port_in_isr() != MINI_OS_FALSE)
         return MINI_OS_ERR_ISR;
 
-    err = mini_os_permission_check_current(&topic->obj, MINI_OS_PERM_READ);
-    if (err != MINI_OS_OK)
-        return err;
     err = mini_os_obj_acquire(&topic->obj);
     if (err != MINI_OS_OK)
         return err;
