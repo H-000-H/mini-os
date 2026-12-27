@@ -132,6 +132,22 @@ mini_os_irq_restore:
 #endif
     bx      lr
 
+    .global mini_os_primask_save
+    .thumb_func
+    .type mini_os_primask_save, %function
+mini_os_primask_save:
+    mrs     r0, primask
+    cpsid   i
+    bx      lr
+
+    .global mini_os_primask_restore
+    .thumb_func
+    .type mini_os_primask_restore, %function
+mini_os_primask_restore:
+    msr     primask, r0
+    isb
+    bx      lr
+
 @ PendSV context switch
     .global pendsv_handler
     .thumb_func
@@ -338,6 +354,15 @@ mini_os_sev:
     .type mini_os_wfi, %function
 mini_os_wfi:
     wfi
+    bx      lr
+
+    .global mini_os_sleep_wfi
+    .thumb_func
+    .type mini_os_sleep_wfi, %function
+mini_os_sleep_wfi:
+    dsb
+    wfi
+    isb
     bx      lr
 
     .global mini_os_pause

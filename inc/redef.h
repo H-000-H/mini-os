@@ -558,6 +558,10 @@ MINI_OS_STATIC_INLINE void mini_os_set_name(char* dst, const char* name, mini_os
 #define mini_os_boolify(val) (!!(val))
 
 /* Cortex-M SCB / SysTick registers */
+#define MINI_OS_SCB_ICSR (*(volatile mini_os_uint32_t*)0xE000ED04u) /**< Interrupt Control and State Register */
+#define MINI_OS_SCB_ICSR_PENDSTCLR (1u << 25)                         /**< Clear pending SysTick exception */
+#define MINI_OS_SCB_ICSR_PENDSTSET (1u << 26)                         /**< SysTick exception pending bit */
+#define MINI_OS_SCB_ICSR_PENDSVSET (1u << 28)                         /**< PendSV exception pending bit */
 #define MINI_OS_SCB_SHPR3 (*(volatile mini_os_uint32_t*)0xE000ED20u) /**< System Handler Priority Register 3 (32-bit word access; ARMv6-M forbids byte writes) */
 #define MINI_OS_PENDSV_IRQ *(volatile mini_os_uint8_t*)0xE000ED22      /**< PendSV priority byte (SHPR3) */
 #define MINI_OS_SYSTICK_IRQ *(volatile mini_os_uint8_t*)0xE000ED23     /**< SysTick priority byte (SHPR3) */
@@ -567,6 +571,7 @@ MINI_OS_STATIC_INLINE void mini_os_set_name(char* dst, const char* name, mini_os
 #define MINI_OS_SYSTICK_CTRL_ENABLE (1u << 0)
 #define MINI_OS_SYSTICK_CTRL_TICKINT (1u << 1)
 #define MINI_OS_SYSTICK_CTRL_CLKSOURCE (1u << 2) /**< 1 = processor clock */
+#define MINI_OS_SYSTICK_CTRL_COUNTFLAG (1u << 16) /**< 1 if SysTick counted to 0 since last read */
 
 #if defined(__cplusplus)
 }

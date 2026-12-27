@@ -256,15 +256,6 @@
 #define MINI_OS_USE_FPU MINI_OS_NO_FPU
 #endif
 
-/* Must be >= MINI_OS_THREAD_MIN_STACK_SIZE. */
-#ifdef CONFIG_MINI_OS_DEFAULT_IDLE_STACK_SIZE
-#define MINI_OS_DEFAULT_IDLE_STACK_SIZE CONFIG_MINI_OS_DEFAULT_IDLE_STACK_SIZE
-#elif defined(MINI_OS_DEFAULT_IDLE_STACK_SIZE)
-/* external override */
-#else
-#define MINI_OS_DEFAULT_IDLE_STACK_SIZE 256
-#endif
-
 #define MINI_OS_CONTROL_REGISTER_MSP_PRIVILEGE 0u
 #define MINI_OS_CONTROL_REGISTER_MSP_USER 1u
 #define MINI_OS_CONTROL_REGISTER_PSP_PRIVILEGE 2u
@@ -318,6 +309,43 @@
 #endif
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 
+/* Single-core automatic Tickless Idle low-power sleep (0 = plain WFI, 1 = automatic Tickless sleep).
+ * Requires MINI_OS_SMP == 0 and MINI_OS_TICK_WHEEL_OPT == 1. */
+#ifdef CONFIG_MINI_OS_TICKLESS_IDLE
+#define MINI_OS_TICKLESS_IDLE CONFIG_MINI_OS_TICKLESS_IDLE
+#elif defined(MINI_OS_TICKLESS_IDLE)
+/* external override */
+#else
+#define MINI_OS_TICKLESS_IDLE 0
+#endif
+
+/* Minimum expected idle ticks required before entering Tickless sleep (must be >= 2). */
+#ifdef CONFIG_MINI_OS_TICKLESS_MIN_TICKS
+#define MINI_OS_TICKLESS_MIN_TICKS CONFIG_MINI_OS_TICKLESS_MIN_TICKS
+#elif defined(MINI_OS_TICKLESS_MIN_TICKS)
+/* external override */
+#else
+#define MINI_OS_TICKLESS_MIN_TICKS 2u
+#endif
+
+/* Optional software ceiling on a single Tickless sleep span (0 = auto hardware maximum). */
+#ifdef CONFIG_MINI_OS_TICKLESS_MAX_TICKS
+#define MINI_OS_TICKLESS_MAX_TICKS CONFIG_MINI_OS_TICKLESS_MAX_TICKS
+#elif defined(MINI_OS_TICKLESS_MAX_TICKS)
+/* external override */
+#else
+#define MINI_OS_TICKLESS_MAX_TICKS 0u
+#endif
+
+/* Optional fixed CPU cycle compensation when pausing/reprogramming SysTick across sleep. */
+#ifdef CONFIG_MINI_OS_TICKLESS_STOP_COMP_CYCLES
+#define MINI_OS_TICKLESS_STOP_COMP_CYCLES CONFIG_MINI_OS_TICKLESS_STOP_COMP_CYCLES
+#elif defined(MINI_OS_TICKLESS_STOP_COMP_CYCLES)
+/* external override */
+#else
+#define MINI_OS_TICKLESS_STOP_COMP_CYCLES 0u
+#endif
+
 /* 64-bit tick counting via 32-bit wrap-around counter (enables mini_os_get_tick_long_time()). */
 #ifdef CONFIG_MINI_OS_LONG_TIME
 #define MINI_OS_LONG_TIME CONFIG_MINI_OS_LONG_TIME
@@ -354,6 +382,15 @@
 #define MINI_OS_SMP 0
 #endif
 
+#if MINI_OS_TICKLESS_IDLE
+#if MINI_OS_SMP
+#error "MINI_OS_TICKLESS_IDLE: single-core tickless sleep requires MINI_OS_SMP == 0"
+#endif
+#if !MINI_OS_TICK_WHEEL_OPT
+#error "MINI_OS_TICKLESS_IDLE: requires MINI_OS_TICK_WHEEL_OPT == 1"
+#endif
+#endif
+
 #ifdef CONFIG_MINI_OS_CPU_NUM
 #define MINI_OS_CPU_NUM CONFIG_MINI_OS_CPU_NUM
 #elif defined(MINI_OS_CPU_NUM)
@@ -385,6 +422,18 @@
 #define MINI_OS_DEFAULT_TIME_SLICE 5u
 #else
 #define MINI_OS_DEFAULT_TIME_SLICE 0
+#endif
+
+/* Idle stack size (>= MINI_OS_THREAD_MIN_STACK_SIZE; defaults to 512 when Tickless
+ * Idle runs time-wheel/deadline/timer advance and deep-sleep hooks on idle stack). */
+#ifdef CONFIG_MINI_OS_DEFAULT_IDLE_STACK_SIZE
+#define MINI_OS_DEFAULT_IDLE_STACK_SIZE CONFIG_MINI_OS_DEFAULT_IDLE_STACK_SIZE
+#elif defined(MINI_OS_DEFAULT_IDLE_STACK_SIZE)
+/* external override */
+#elif MINI_OS_TICKLESS_IDLE
+#define MINI_OS_DEFAULT_IDLE_STACK_SIZE 512
+#else
+#define MINI_OS_DEFAULT_IDLE_STACK_SIZE 256
 #endif
 
 /* Object lookup registries by name (threads, semaphores, mutexes). */

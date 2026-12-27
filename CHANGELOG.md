@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Single-Core Tickless Idle Sleep (`MINI_OS_TICKLESS_IDLE`, `inc/schedule.h`, `src/schedule.c`, `src/thread.c`, `arch/arm/cortex-m/port/port.S`)**:
+  - Added single-core low-power SysTick tickless sleep (`WFI`, `PENDSTSET` genuine ISR tick stepping, `MINI_OS_TICKLESS_MIN_TICKS` / `_MAX_TICKS` / `_STOP_COMP_CYCLES`), wake-lock reference counting (`mini_os_lp_lock()` / `mini_os_lp_unlock()`), and deep-sleep enter/exit board hooks (`mini_os_lp_set_hooks()`); increased default `MINI_OS_DEFAULT_IDLE_STACK_SIZE` to `512` B when enabled.
+
+- **High-End Aligned Splitting, Dynamic 16 B-Quantum Dual-Bitmap Pages (`CONFIG_OPEN_SLAB`), and Standalone `mini_os_slab_t` (`inc/memory.h`, `inc/mem_heap.h`, `src/memory.c`, `docs/memory_benchmark.md`)**:
+  - **#2 High-end aligned allocation**: `mini_os_memory_freelist_alloc_aligned()` splits aligned blocks downward from block tops (`ALIGN_DOWN`) with enforced 8-byte size/align alignment so DMA and page allocations stay clear of the lower contiguous heap.
+  - **#3 Dual-bitmap dynamic 1 KiB pages (`CONFIG_OPEN_SLAB`)**: replaced fixed size-class dynamic slabs with `16 B`-quantum (`64`-slot) `1 KiB` pages (`busy_bm` + `end_bm`, SWAR O(log k) bit-run finding, 4 availability buckets, bloom-filtered O(1) non-bitmap `free()`, interior/header/double-free rejection, and empty-page coalescing back to freelist); supports coexistence with `CONFIG_MINI_OS_SLAB_STATIC`.
+  - **Compiler-trimmed `.bss` static slab & caller-owned `mini_os_slab_t`**: kept `CONFIG_MINI_OS_SLAB_STATIC` at `0 B` `.bss` when disabled, defaulted `MINI_OS_SLAB_STATIC_SIZE` to `MINI_OS_SLAB_CLASS_COUNT * 1024 B`, and added `mini_os_slab_init()` / `deinit()` / `alloc[_isr]()` / `free[_isr]()` / `used()` / `peak()` / `reset_peak()` supporting both multi-class paged (`slot_size == 0`) and uniform fixed-slot (`slot_size > 0`) caller-supplied buffers.
+  - Added pure-English benchmark report [`docs/memory_benchmark.md`](docs/memory_benchmark.md) and expanded verification across `-m64` ASan+UBSan, `-m32`, 4-thread SMP ASan, bare-metal Cortex-M7 QEMU, QEMU kernel suite (`236 pass, 0 fail`), Renode SMP suite (`45 pass, 0 fail`), and 6-target `-Werror` matrix.
+
 - **Immediate Cross-Core PI Preemption & SMP Concurrency Documentation (`src/thread.c`, `test/smp/`, `docs/mini-os.md`, `README.md`)**:
   - Updated `mini_os_thread_sched_attrs_apply()` and `mini_os_thread_set_deadline()` to capture relinked runnable remote threads under the scheduler lock and invoke `mini_os_schedule_preempt_core(target_core)` after lock release, eliminating the up-to-1-tick priority-inversion delay when a remote mutex holder is `READY` behind an intermediate-priority thread while keeping local-core `mutex_unlock()` handoffs unpreempted.
   - Added sub-tick remote IPI preemption regression check inside `case_mutex_pi_chain_smp` (`test/smp/cases/src/case-heavy-lock-storm.cc`, Renode SMP `45 pass, 0 fail`).

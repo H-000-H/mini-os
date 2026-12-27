@@ -2,7 +2,7 @@
 
 Standalone kernel test suites with **zero dependency on `mini-tree` or vendor HALs**, split into two targets:
 
-1. **Single-core QEMU Kernel Suite ([`test/qemu/`](qemu/))**: runs on `mps2-an500` (ARM Cortex-M7) across **11 phases (`00`..`10`), 221 assertions**.
+1. **Single-core QEMU Kernel Suite ([`test/qemu/`](qemu/))**: runs on `mps2-an500` (ARM Cortex-M7) across **11 phases (`00`..`10`), 236 assertions**.
 2. **4-core Renode SMP Suite ([`test/smp/`](smp/))**: runs on Renode `nxp-s32k388` (4 x Cortex-M7) across **12 multi-core cases, 45 checks**, exercising cross-core IPIs, lock-free per-core workqueues, spinlocks, transitive PI chains and immediate remote-core IPI preemption, ACL permission whitelists/tamper recovery, SMP load balancing/affinity migration, `SCHED_DEADLINE`, and teardown/leak safety.
 
 ---
@@ -16,7 +16,7 @@ cd test/qemu
 ./run.sh --list         # list available phases
 ```
 
-Output streams line by line, ending with `RESULT: 221 pass, 0 fail` (non-zero exit code on failure).
+Output streams line by line, ending with `RESULT: 236 pass, 0 fail` (non-zero exit code on failure).
 
 | File / Phase | Coverage |
 | :--- | :--- |
@@ -28,7 +28,7 @@ Output streams line by line, ending with `RESULT: 221 pass, 0 fail` (non-zero ex
 | `t04_mutex.c` (`[04]`) | Normal/recursive locks, chained PI/DI inheritance & rollback, temporary DL-class promotion, `kill_held`, static teardown rejection |
 | `t05_queue.c` (`[05]`) | Fixed-size FIFO queues, full/empty boundaries, multi-writer/reader concurrency, `send_isr`, `enable_kill` |
 | `t06_event.c` (`[06]`) | 32-bit bitmap events: OR / WHOLE matching, snapshot consumption, multi-waiter `registered_bits`, `auto_clear` toggle, `give`/`take` aliases, `set_isr`, `kill` |
-| `t07_timer_and_stress.c` (`[07]`) | HARD / SOFT timers, sorted prime-slot early exit, phase scatter (`phased`), ISR congestion deferral (`DEFER`), Tickless wakeup coalescing (`COALESCE`), `nearest_expire` rebuild, concurrency stress & zero heap leak |
+| `t07_timer_and_stress.c` (`[07]`) | HARD / SOFT timers, sorted prime-slot early exit, phase scatter (`phased`), ISR congestion deferral (`DEFER`), Tickless wakeup coalescing (`COALESCE`), `nearest_expire` rebuild, automatic single-core Tickless low-power sleep (`mini_os_lp_*`), concurrency stress & zero heap leak |
 | `t08_permission_and_ipc.c` (`[08]`) | Object whitelist layer (dynamic/static, READ/WRITE/RW, immediate `remove` waiter eviction, `seal`, TCB `thread_uid` anti-spoofing, ISR isolation), global verify hook, `topic` pub-sub & zero-copy `mbox` |
 | `t09_mpu_isolation.c` (`[09]`) | ARMv7-M hardware MPU sandbox (Regions 0..7), transparent `.mini_os_syscalls` `SVC #0xFE` gate for unprivileged threads, user-pointer rejection, `MemManage` single-thread termination & auto `mbox` recovery |
 | `t10_ipi_and_workqueue.c` (`[10]`) | SMP IPI coalesced bitmap & lock-free payload mailbox, per-core lock-free MPSC workqueue (FIFO + `CLZ` priority + `RERUN` coalescing), SMP FPU init, per-core MPU & MSP sentinel checks |

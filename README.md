@@ -12,14 +12,14 @@ The kernel separates its portable scheduler, synchronization, IPC, and memory co
 
 | Subsystem | Capabilities |
 | :--- | :--- |
-| **Scheduler (`UP` & `SMP`)** | 32 priority levels (`0` = highest, `MINI_OS_PRIORITY - 1` = idle) via O(1) `CTZ` ready bitmap; switchable single-core (`MINI_OS_SMP = 0`) or private per-core runqueues (`MINI_OS_SMP = 1`, `MINI_OS_CPU_NUM`) with CPU affinity bitmasks, load-aware core selection (`pick_core`), cooldown-guarded idle pulling, single-core wakeup fast paths, non-coherent M7 D-Cache skipping via `last_core`, uniform SMP round-robin time slicing (skipping rotation with no peer), 31-slot Mersenne prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT` + Tickless idle), same-priority `SCHED_EDF`, and per-core admitted `SCHED_DEADLINE` (CBS + GRUB reclaiming) |
+| **Scheduler (`UP` & `SMP`)** | 32 priority levels (`0` = highest, `MINI_OS_PRIORITY - 1` = idle) via O(1) `CTZ` ready bitmap; switchable single-core (`MINI_OS_SMP = 0`) or private per-core runqueues (`MINI_OS_SMP = 1`, `MINI_OS_CPU_NUM`) with CPU affinity bitmasks, load-aware core selection (`pick_core`), cooldown-guarded idle pulling, single-core wakeup fast paths, non-coherent M7 D-Cache skipping via `last_core`, uniform SMP round-robin time slicing (skipping rotation with no peer), 31-slot Mersenne prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT`), single-core automatic Tickless low-power sleep (`MINI_OS_TICKLESS_IDLE` + `mini_os_lp_*` wake locks / deep-sleep hooks), same-priority `SCHED_EDF`, and per-core admitted `SCHED_DEADLINE` (CBS + GRUB reclaiming) |
 | **Threads** | Dynamic and static creation (including affinity-pinned and MPU-sandboxed unprivileged threads), suspend / resume, runtime priority and timeslice updates (with PI rollback), explicit `yield`, tick / millisecond / deadline delays, exit cleanup hooks, per-core idle hook, and optional join / detach |
 | **Mutex & PI** | Optional recursive locking; priority- and deadline-ordered waitlists (`DL` -> priority -> `EDF` -> FIFO); transitive priority and deadline inheritance with early-exit propagation, immediate remote-core PI preemption via IPI under SMP, and `kill_held` force-release on owner deletion |
 | **Sync & Queues** | Counting / binary semaphores (`to_binary` / `to_counting`, `*_isr`, `kill`); optional 32-bit `event` objects (`OR` / `WHOLE`, snapshot consumption, `bit_refs[32]` O(popcount) tracking, `AUTO_CLEAR` thundering-herd suppression); fixed-size FIFO message queues; unified SMP-aware critical sections & reentrant spinlocks (`inc/critical.h`, `inc/spinlock.h`) |
 | **Guarded IPC & MPU Sandbox** | Optional per-object thread ACL whitelist (`MINI_OS_PERMISSION`, `READ`/`WRITE`/`RW`/`ISR` grants, runtime evict, `seal`, monotonic `thread_uid` anti-spoofing), single global verify hook (`CRC` / `FNV-1a` / `SHA-256`), one-to-many `topic` state pub-sub, zero-copy `mbox` ownership-transfer (with dead-holder auto-recovery), and ARMv7-M hardware `MPU` sandbox (`MINI_OS_MPU`: `.mini_os_syscalls` `SVC` gate, `nPRIV = 1` isolated PSP stack + 5 dynamic slots, `MemManage` single-thread kill) |
 | **IPI & Workqueue** | Per-core coalesced atomic bitmap + lock-free MPSC payload IPI mailboxes (`inc/ipi.h`), plus optional lock-free per-core MPSC bottom-half workqueue (`MINI_OS_WORKQUEUE`, `CLZ` priority levels, `RERUN` coalescing, `SEQ_CST` wakeup skip when actively draining) |
 | **Timers** | Optional `HARD` (ISR context) and `SOFT` (service thread) timers on a 31-slot prime wheel with phase scattering, `DEFER` congestion bound, and Tickless `COALESCE` wakeup snapping |
-| **Memory Manager** | O(1) 23-bin segregated free lists (`bin_bitmap` + `free_bins[23]`) with 4-byte boundary tags for O(1) physical coalescing, power-of-2 aligned allocation (`mini_os_malloc_aligned()`), dual-magic double-free protection, linker-defined heap (`0 B` in `.bss`), optional `CONFIG_OPEN_SLAB` / `CONFIG_MINI_OS_SLAB_STATIC`, standalone bare-metal reuse (`memory.c` has no scheduler dependency), and per-pool SMP spinlocks |
+| **Memory Manager** | O(1) 23-bin segregated free lists (`bin_bitmap` + `free_bins[23]`) with compact 8-byte allocated headers (reusing free payload for links + 4-byte boundary tags for O(1) coalescing), high-end power-of-2 aligned allocation (`mini_os_malloc_aligned()`), dual-magic double-free protection, linker-defined heap (`0 B` in `.bss`), optional `CONFIG_OPEN_SLAB` dynamic 16 B-quantum dual-bitmap 1 KiB page allocator (16..128 B default with SWAR O(log k) run finding, 4 tightest-fit buckets, bloom-filtered O(1) `free()`, interior-pointer rejection, and empty-page coalescing), optional config-sized `.bss` `CONFIG_MINI_OS_SLAB_STATIC` (`0 B` `.bss` when off), standalone caller-owned `mini_os_slab_t` API (multi-class or uniform fixed-slot), standalone bare-metal reuse (`memory.c` has no scheduler dependency), and per-pool SMP spinlocks |
 | **Port & Safety** | Pure `.S` context switching and IRQ masking (`PRIMASK` or `BASEPRI` zero-latency threshold on M3/M4/M7), fail-fast `CPUID` mismatch probe, lazy / SMP FPU stacking, M7 L1 I/D-Cache maintenance, SMP secondary core bringup, and per-core MSP overflow sentinels |
 
 > **SMP Synchronization Rule (`MINI_OS_SMP = 1`)**: Relying on thread priority differences or equal-priority non-preemption ("priority mutual exclusion") is invalid under SMP because cores execute concurrently and time slicing defaults on. Always synchronize shared state with `mini_os_mutex_*`, `mini_os_spinlock_*`, `MINI_OS_ENTER_CRITICAL[_STRICT]()`, or `MINI_OS_ATOMIC_*`. Legacy single-core UP task groups that rely on single-core serialization must pin all cooperating threads to the same core (`mini_os_thread_create_affinity` / `mini_os_thread_set_affinity`) and call `mini_os_thread_set_timeslice(thread, 0)`.
@@ -41,7 +41,7 @@ Measured with `arm-none-eabi-gcc 16.2.0` (`-std=c11 -Os -ffunction-sections -fda
 | `M7 SMP` 4-Core Full + MPU (coherent; Renode config) | `42759 / 40 / 5913` | `25500 / 40 / 4988` | `30,548 B / 5,952 B` |
 | `M7 SMP` 4-Core Full + MPU (`SMP_CACHE_COHERENT=0`) | `43047 / 40 / 5913` | `25720 / 40 / 4988` | `30,768 B / 5,952 B` |
 
-Per-module breakdowns and `sizeof(...)` object tables are documented in [`docs/mini-os.md` §9](docs/mini-os.md#9-measured-memory-footprint).
+Per-module breakdowns and `sizeof(...)` object tables are documented in [`docs/mini-os.md` §9](docs/mini-os.md#9-measured-memory-footprint). Heap fragmentation, throughput, and allocator `.bss` benchmarks are in [`docs/memory_benchmark.md`](docs/memory_benchmark.md).
 
 ---
 
@@ -55,6 +55,7 @@ Configuration switches resolve in three tiers: `CONFIG_<NAME>` (`mini-tree` Kcon
 | SMP scheduler & core count (`MINI_OS_CPU_NUM`) | `MINI_OS_SMP` | `0` |
 | Hardware D-Cache coherency (`0` = M7 non-coherent flush/inv) | `MINI_OS_SMP_CACHE_COHERENT` | `1` |
 | Prime sorted wheel + Tickless hooks | `MINI_OS_TICK_WHEEL_OPT` | `1` |
+| Single-core Tickless idle low-power sleep & `mini_os_lp_*` APIs (`MINI_OS_TICKLESS_MIN_TICKS` / `_MAX_TICKS` / `_STOP_COMP_CYCLES`) | `MINI_OS_TICKLESS_IDLE` | `0` |
 | Same-priority time slicing (`MINI_OS_DEFAULT_TIME_SLICE`) | `MINI_OS_TIME_SLICE` | `1` if SMP, else `0` |
 | FPU s16–s31 save on M4F/M7 | `MINI_OS_USE_FPU` | `1` (if FPU) |
 | BASEPRI masking (`MINI_OS_IRQ_MAX_SYSCALL_PRIORITY`) | `MINI_OS_IRQ_USE_BASEPRI` | `0` |
@@ -68,7 +69,7 @@ Configuration switches resolve in three tiers: `CONFIG_<NAME>` (`mini-tree` Kcon
 | ACL whitelist, global verify hook, `topic` & zero-copy `mbox` | `MINI_OS_PERMISSION` | `0` |
 | Hardware MPU sandbox, `SVC` gate & `MemManage` kill (M3/M4/M7) | `MINI_OS_MPU` | `0` |
 | Per-core lock-free MPSC bottom-half workqueue | `MINI_OS_WORKQUEUE` | `0` |
-| Small-object slab modes (`OPEN_SLAB` / `MINI_OS_SLAB_STATIC`) | `CONFIG_OPEN_SLAB` / `CONFIG_MINI_OS_SLAB_STATIC` | `off` |
+| Dynamic 16 B-quantum bitmap pages / built-in static `.bss` slab | `CONFIG_OPEN_SLAB` / `CONFIG_MINI_OS_SLAB_STATIC` (+ `_SIZE`) | `off` |
 
 > **CMake & `.config` Note**: `CMakeLists.txt` conditionally adds optional source files (`timer.c`, `event.c`, `permission.c`, `topic.c`, `mbox.c`, `mpu.c`, `workqueue.c`) from `.config` (`=y`). If `.config` exists and you toggle features solely via `-D`, include the matching `.c` files in your target.
 
@@ -94,7 +95,7 @@ Requires `arm-none-eabi-gcc` (or Clang) and `ninja` (GNU extensions such as `__a
 cmake --preset Debug          # or Release
 cmake --build --preset Debug
 
-# Run QEMU Cortex-M7 kernel suite (11 phases, 225 checks -> 0 fail)
+# Run QEMU Cortex-M7 kernel suite (11 phases, 236 checks -> 0 fail)
 ./test/qemu/run.sh
 
 # Run Renode 4-core Cortex-M7 nxp-s32k388 SMP suite (12 cases, 45 checks -> 0 fail)
@@ -109,7 +110,7 @@ cmake --build --preset Debug
 - `src/` — Architecture-independent kernel implementation (`schedule.c`, `thread.c`, `memory.c`, `mutex.c`, `semaphore.c`, `queue.c`, `event.c`, `timer.c`, `permission.c`, `topic.c`, `mbox.c`, `mpu.c`, `workqueue.c`, `critical_internal.h`)
 - `arch/` — Architecture port layer (`arm/cortex-m/port/` implemented; `risc-v/` reserved for future RISC-V port)
 - `test/` — Standalone QEMU Cortex-M7 (`test/qemu/`) and 4-core Renode SMP (`test/smp/`) verification suites
-- `docs/` — Detailed kernel architecture & footprint documentation ([`docs/mini-os.md`](docs/mini-os.md))
+- `docs/` — Detailed kernel architecture & footprint documentation ([`docs/mini-os.md`](docs/mini-os.md), [`docs/memory_benchmark.md`](docs/memory_benchmark.md))
 
 ---
 

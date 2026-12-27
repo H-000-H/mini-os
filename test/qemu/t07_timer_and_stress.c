@@ -389,11 +389,134 @@ static void test_concurrency_stress_and_churn(void)
           mini_os_heap_free_space() == heap_before);
 }
 
+#if MINI_OS_TICKLESS_IDLE
+static volatile uint32_t s_lp_mode;
+static volatile uint32_t s_lp_custom_enter;
+static volatile uint32_t s_lp_custom_exit;
+static volatile uint32_t s_lp_exit_before_cb;
+static volatile uint32_t s_lp_cb_saw_exit;
+static volatile uint32_t s_lp_abort_cnt;
+
+static mini_os_lp_sleep_result_t test_lp_enter(mini_os_uint32_t expected_ticks, mini_os_uint32_t* out_elapsed, void* param)
+{
+    (void)param;
+    if (s_lp_mode == 1u)
+    {
+        s_lp_custom_enter++;
+        s_lp_exit_before_cb = 0u;
+        *out_elapsed = expected_ticks;
+        return MINI_OS_LP_SLEEP_HANDLED;
+    }
+    if (s_lp_mode == 2u)
+    {
+        s_lp_abort_cnt++;
+        if (s_lp_abort_cnt <= 2u)
+            return MINI_OS_LP_SLEEP_ABORT;
+    }
+    return MINI_OS_LP_SLEEP_FALLBACK;
+}
+
+static void test_lp_exit(mini_os_uint32_t elapsed_ticks, void* param)
+{
+    (void)elapsed_ticks;
+    (void)param;
+    s_lp_custom_exit++;
+    s_lp_exit_before_cb = 1u;
+}
+
+static void lp_order_cb(void* arg)
+{
+    (void)arg;
+    s_lp_cb_saw_exit = s_lp_exit_before_cb;
+}
+
+static void test_tickless_idle(void)
+{
+    mini_os_lp_stats_t  st0, st1;
+    mini_os_lp_ops_t    ops = {test_lp_enter, test_lp_exit, NULL};
+    mini_os_tick_t      t0 = 0, t1 = 0, target;
+    mini_os_timer_t*    tm;
+
+    /* 1. Automatic SysTick Tickless sleep during idle delay */
+    (void)mini_os_lp_set_ops(NULL);
+    CHECK("tickless lp_reset_stats succeeds", mini_os_lp_reset_stats() == MINI_OS_OK);
+    (void)mini_os_get_tick(&t0);
+    (void)mini_os_thread_delay_ms(50U);
+    (void)mini_os_get_tick(&t1);
+    CHECK("tickless lp_get_stats rejects NULL and captures auto sleep",
+          mini_os_lp_get_stats(NULL) == MINI_OS_ERR_INVAL &&
+              mini_os_lp_get_stats(&st1) == MINI_OS_OK &&
+              (uint32_t)(t1 - t0) >= 48U && (uint32_t)(t1 - t0) <= 55U &&
+              st1.tickless_entries >= 1U && st1.tickless_entries <= 3U &&
+              st1.total_slept_ticks >= 45U);
+
+    /* 2. Periodic delay_tick_until remains drift-free under automatic Tickless idle */
+    (void)mini_os_get_tick(&t0);
+    target = t0;
+    for (int i = 0; i < 5; i++)
+    {
+        target += 20;
+        (void)mini_os_thread_delay_tick_until((mini_os_uint32_t)target);
+    }
+    (void)mini_os_get_tick(&t1);
+    CHECK("periodic delay_tick_until 5x20 has zero drift under Tickless idle",
+          (uint32_t)(t1 - t0) >= 100U && (uint32_t)(t1 - t0) <= 103U);
+
+    /* 3. Wake lock blocks Tickless sleep and reverts to plain WFI fallbacks */
+    CHECK("wake_unlock underflow rejected", mini_os_lp_wake_unlock() == MINI_OS_ERR_INVAL);
+    CHECK("wake_lock nesting tracked",
+          mini_os_lp_wake_lock() == MINI_OS_OK &&
+              mini_os_lp_wake_lock() == MINI_OS_OK &&
+              mini_os_lp_wake_lock_count() == 2U &&
+              mini_os_lp_wake_unlock() == MINI_OS_OK &&
+              mini_os_lp_wake_lock_count() == 1U);
+    (void)mini_os_lp_get_stats(&st0);
+    (void)mini_os_thread_delay_ms(12U);
+    (void)mini_os_lp_get_stats(&st1);
+    CHECK("wake_lock inhibits Tickless entries and falls back to WFI",
+          st1.tickless_entries == st0.tickless_entries && st1.wfi_fallbacks > st0.wfi_fallbacks);
+    CHECK("wake_unlock re-enables Tickless idle",
+          mini_os_lp_wake_unlock() == MINI_OS_OK && mini_os_lp_wake_lock_count() == 0U);
+    (void)mini_os_lp_get_stats(&st0);
+    (void)mini_os_thread_delay_ms(20U);
+    (void)mini_os_lp_get_stats(&st1);
+    CHECK("Tickless resumes after final wake_unlock", st1.tickless_entries > st0.tickless_entries);
+
+    /* 4. Board custom deep-sleep hook HANDLED calls exit() before timer callbacks & ABORT falls back to WFI */
+    s_lp_mode = 1u;
+    s_lp_custom_enter = s_lp_custom_exit = s_lp_exit_before_cb = s_lp_cb_saw_exit = 0u;
+    (void)mini_os_lp_set_ops(&ops);
+    tm = mini_os_timer_create("lpc", lp_order_cb, NULL, 10, MINI_OS_TIMER_FLAG_ONE_SHOT, MINI_OS_TIMER_FLAG_HARD);
+    CHECK("custom LP timer created", tm != NULL);
+    (void)mini_os_lp_get_stats(&st0);
+    (void)mini_os_timer_start(tm);
+    (void)mini_os_thread_delay_tick(15U);
+    (void)mini_os_lp_get_stats(&st1);
+    CHECK("custom LP HANDLED restores exit() hook before timer dispatch",
+          s_lp_custom_enter >= 1U && s_lp_custom_exit >= 1U && s_lp_cb_saw_exit == 1U &&
+              st1.custom_entries > st0.custom_entries);
+    (void)mini_os_timer_delete(tm);
+
+    s_lp_mode = 2u;
+    s_lp_abort_cnt = 0u;
+    (void)mini_os_lp_get_stats(&st0);
+    (void)mini_os_thread_delay_ms(12U);
+    (void)mini_os_lp_get_stats(&st1);
+    CHECK("custom LP ABORT vetoes tick suppression cleanly",
+          s_lp_abort_cnt >= 2U && st1.wfi_fallbacks > st0.wfi_fallbacks);
+
+    (void)mini_os_lp_set_ops(NULL);
+}
+#endif /* MINI_OS_TICKLESS_IDLE */
+
 void t07_timer_and_stress(void)
 {
     test_timers();
 #if MINI_OS_TICK_WHEEL_OPT
     test_timer_wheel_opt();
+#endif
+#if MINI_OS_TICKLESS_IDLE
+    test_tickless_idle();
 #endif
     test_concurrency_stress_and_churn();
 }

@@ -37,13 +37,13 @@
 
 | Subsystem | Capabilities |
 | :--- | :--- |
-| Scheduling | 32-level priority preemption, O(1) CTZ ready bitmap, single-core or SMP per-core runqueues (`MINI_OS_SMP`) with affinity/load-pick/idle-pull migration, uniform SMP time slicing with no-peer skip, 31-slot prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT`), and optional EDF / `SCHED_DEADLINE` (CBS + GRUB reclaiming + O(1) head/tail fast paths) |
+| Scheduling | 32-level priority preemption, O(1) CTZ ready bitmap, single-core or SMP per-core runqueues (`MINI_OS_SMP`) with affinity/load-pick/idle-pull migration, uniform SMP time slicing with no-peer skip, 31-slot prime sorted time wheel (`MINI_OS_TICK_WHEEL_OPT`), single-core automatic Tickless low-power idle (`MINI_OS_TICKLESS_IDLE` + `mini_os_lp_*`), and optional EDF / `SCHED_DEADLINE` (CBS + GRUB reclaiming + O(1) head/tail fast paths) |
 | Thread | Dynamic and static creation (including affinity-bound and MPU-sandboxed unprivileged threads), suspend/resume, dynamic priority & timeslice changes (with PI rollback), cleanup callback, idle hook, and optional detach/join |
 | Sync | Counting/binary semaphores, optional recursive mutexes with chained PI/DI and remote-core IPI preemption, optional 32-bit bitmap event objects, and unified SMP-aware `critical.h`/`spinlock.h` locks |
 | Communication | Fixed-size message queues (`queue`), one-to-many pub-sub state topics (`topic`), zero-copy ownership-transfer mailboxes (`mbox`), coalesced bitmap + MPSC payload IPI mailboxes (`ipi`), and lock-free per-core bottom-half workqueues (`workqueue`) |
 | Protection | Optional per-object whitelist (`MINI_OS_PERMISSION`) with `thread_uid` anti-spoofing and global payload verify hook, plus ARMv7-M hardware MPU sandbox (`MINI_OS_MPU`) with `.mini_os_syscalls` `SVC` gate and `MemManage` single-thread fault isolation |
 | Timer | Optional `HARD` (tick/ISR context) and `SOFT` (dedicated service thread) timers on a separate timer wheel (`phased`/`defer`/`coalesce`) |
-| Memory | O(1) 23-bin segregated free lists (`bin_bitmap` + boundary-tag adjacent coalescing, power-of-2 aligned `mini_os_malloc_aligned`, dual-magic double-free detection) plus optional `OPEN_SLAB` / `MINI_OS_SLAB_STATIC` allocators over linker-defined heap bounds |
+| Memory | O(1) 23-bin segregated free lists (`bin_bitmap` + compact 8-byte allocated headers + boundary-tag adjacent coalescing, high-end `mini_os_malloc_aligned` splitting, dual-magic double-free detection), optional `CONFIG_OPEN_SLAB` dynamic 16 B-quantum dual-bitmap 1 KiB page allocator, optional config-sized `.bss` `CONFIG_MINI_OS_SLAB_STATIC` (`0 B` when disabled), and standalone caller-owned `mini_os_slab_t` static slabs over linker-defined heap bounds |
 | Port layer | ARM Cortex-M0/M0+/M3/M4/M7 pure `.S` port (`port.S`, zero inline asm in C): `PRIMASK`/`BASEPRI`, lazy/SMP FPU, D-Cache/I-Cache ops, SMP secondary core init, and MSP sentinel |
 | Portability | Freestanding builtins for GCC/Clang with an ISO C11 `_Generic` IRQ-masked atomic fallback |
 
@@ -128,6 +128,19 @@ Two independent switches—both `0` (off) by default—add deadline scheduling. 
   - `mini_os_deadline_thread_set_bandwidth(thread, runtime, period)` is permitted only while `BLOCKED` or `SUSPENDED` (`0` keeps the existing field), re-validates the 95% cap with rollback on failure, and applies at the next job without altering the current deadline.
   - `mini_os_thread_delete(_static)` frees the activation semaphore and bandwidth share; `suspend` freezes remaining time to the deadline in `resume_time` and `resume` restores it.
 
+### 2.6 Single-Core Low-Power Sleep (`MINI_OS_TICKLESS_IDLE`, Optional)
+
+When `MINI_OS_SMP == 0` and `MINI_OS_TICK_WHEEL_OPT == 1`, setting `MINI_OS_TICKLESS_IDLE = 1` (`0` by default) enables zero-config single-core Tickless Idle inside `mini_os_thread_idle_hook()` via `mini_os_tickless_idle_sleep()` (`inc/schedule.h`, `src/schedule.c`):
+
+- **Automatic built-in Cortex-M SysTick Tickless WFI**: Under a `PRIMASK = 1` critical guard (`mini_os_primask_save()` / `mini_os_primask_restore()` in `port.S`, so wakeup suppression works identically even when `MINI_OS_IRQ_USE_BASEPRI = 1`), the idle loop verifies `runnable_count == 0`, no ready `SCHED_DEADLINE` threads, and no pending `PendSV`, then queries `mini_os_tickless_next_delta()` across the thread wheel, software `timer` wheel, and `dl_all_list` periodic deadlines. If the span meets `MINI_OS_TICKLESS_MIN_TICKS` (default `2`, capped to hardware 24-bit SysTick capacity `0x00FFFFFF / reload_1tick` and optional `MINI_OS_TICKLESS_MAX_TICKS`), SysTick pauses cleanly, checks rollover boundary races (`COUNTFLAG` / `PENDSTSET`), compensates sub-tick carryover cycles (`s_subtick_cycles`) plus optional `MINI_OS_TICKLESS_STOP_COMP_CYCLES`, reprograms SysTick for a one-shot wakeup, and executes `mini_os_sleep_wfi()` (`dsb; wfi; isb` in `port.S`). On expiry or early external IRQ wakeup, elapsed ticks and fractional residual cycles are computed, periodic SysTick is restored, and kernel ticks advance via `s_tickless_pending_ticks` + `SCB->ICSR.PENDSTSET` so `mini_os_tickless_step()` and `HARD` timer callbacks run in genuine `SysTick` Handler mode (`mini_os_port_in_isr() == TRUE`) right after `mini_os_lp_exit_sleep()` restores clocks.
+- **Board deep-sleep / Stop-mode hooks**: Boards can override weak `mini_os_lp_enter_sleep()` / `mini_os_lp_exit_sleep()` or register runtime callbacks via `mini_os_lp_set_ops(ops)`:
+  - `MINI_OS_LP_SLEEP_FALLBACK`: fall through to the built-in Cortex-M SysTick Tickless WFI path.
+  - `MINI_OS_LP_SLEEP_HANDLED`: board hook entered a deeper low-power mode (e.g., LPTIM/RTC-backed Stop) and wrote `*out_elapsed_ticks`.
+  - `MINI_OS_LP_SLEEP_ABORT`: veto tick suppression and execute a normal `WFI`.
+  - `mini_os_lp_exit_sleep(elapsed_ticks)` always runs with `PRIMASK = 1` **before** `mini_os_tickless_step()` is pended so PLLs and peripheral clocks recover ahead of `HARD` timers and woken threads.
+- **ISR-safe driver wake locks & statistics**: Drivers holding active DMA/UART transfers call `mini_os_lp_wake_lock()` / `mini_os_lp_wake_unlock()` (and `mini_os_lp_wake_lock_count()`); any active lock forces plain `WFI` without suppressing ticks (collapsing to inline no-ops when `MINI_OS_TICKLESS_IDLE == 0`). Runtime counters (`tickless_entries`, `custom_entries`, `wfi_fallbacks`, `early_wakeups`, `total_slept_ticks`) are inspected and cleared via `mini_os_lp_get_stats()` and `mini_os_lp_reset_stats()`.
+- **Idle stack sizing**: `MINI_OS_DEFAULT_IDLE_STACK_SIZE` automatically defaults to `512` B when `MINI_OS_TICKLESS_IDLE = 1` (vs `256` B when off) to accommodate `mini_os_lp_*` hooks and sleep state cleanly.
+
 ---
 
 ## 3. Threads and Synchronization Primitives
@@ -210,9 +223,13 @@ Implementation: `lib/mini-os/src/timer.c`. Timers run on an **independent timer 
 
 Implementation: `lib/mini-os/src/memory.c` and `inc/mem_heap.h`.
 
-- **Heap allocator**: O(1) 23-bin segregated free lists (`bin_bitmap` + `free_bins[23]`) with block splitting (when remainder ≥ 16 B header + 16 B min payload), 4-byte footer boundary-tag O(1) neighbor coalescing on `free`, incremental O(1) `free_size` tracking, power-of-2 aligned allocation (`mini_os_memory_alloc_aligned()` / `mini_os_malloc_aligned()`, freed cleanly via `mini_os_free()`), and dual-magic corruption/double-free detection (`0xA5A5A5A5` allocated, `0x5A5A5A5A` free).
+- **Heap allocator**: O(1) 23-bin segregated free lists (`bin_bitmap` + `free_bins[23]`) with compact **8-byte allocated block headers** (`size+flags` + `magic`; when free, the doubly-linked list node lives at payload offset `+0` and the 4-byte boundary footer sits at payload end, requiring min payload 16 B on 32-bit), block splitting (when remainder ≥ 8 B header + min payload), O(1) neighbor coalescing on `free`, incremental O(1) `free_size` tracking, high-end power-of-2 aligned allocation (`mini_os_memory_alloc_aligned()` / `mini_os_malloc_aligned()`, placing high-alignment DMA buffers at the top of free blocks via `ALIGN_DOWN` so low free memory stays contiguous without prefix holes, freed cleanly via `mini_os_free()`), and dual-magic corruption/double-free detection (`0xA5A5A5A5` allocated, `0x5A5A5A5A` free).
 - **Linker-defined region**: `lib/mini-os/mini-os-heap.ld` defines `__mini_os_heap_start` and `__mini_os_heap_end` between `.bss` and the MSP stack, so **the heap does not inflate `.bss`** (unlike FreeRTOS `ucHeap` or RT-Thread `rtt_heap`).
-- **Optional slab allocator**: size classes 16/32/64/128/256 B (plus 512 B with `MINI_OS_SLAB_LONG`) in 2 KiB pages, backed either by `1 / MINI_OS_SLAB_PROPORTION` of the heap (default `1/4`) or a dedicated static buffer (`MINI_OS_SLAB_STATIC`); larger allocations fall back to the free list.
+- **Dynamic 16 B-quantum bitmap zone (`CONFIG_OPEN_SLAB`)**: replaces fixed size-class dynamic slabs; zero upfront pre-carving (`0 B` reserved at init). Borrows 1 KiB (`64 × 16 B` quantums) pages on demand from the high end of freelist blocks (`1..MINI_OS_OPEN_BM_MAX_BYTES`, default `128 B` = `1..8` quantums), tracks all mixed sizes in two 64-bit bitmaps (`busy_bm` + `end_bm`) with SWAR O(log k) contiguous bit-run finding and 4 tightest-fit availability buckets (`max_run` `1`, `2..3`, `4..7`, `≥ 8`), bypasses non-bitmap `free()` calls in O(1) via a 64-bit bloom mask, rejects double-frees / interior pointers / metadata addresses, and immediately returns emptied pages to the freelist for physical coalescing. Can coexist orthogonally with `CONFIG_MINI_OS_SLAB_STATIC`.
+- **Static slab options (`CONFIG_MINI_OS_SLAB_STATIC` & standalone `mini_os_slab_t`)**:
+  - `CONFIG_MINI_OS_SLAB_STATIC`: completely compiled out (`0 B` `.bss`) unless enabled. When enabled, provisions a built-in `.bss` array (`CONFIG_MINI_OS_SLAB_STATIC_SIZE`, defaulting to `MINI_OS_SLAB_CLASS_COUNT × 1024 B`, i.e. `5 KiB` or `6 KiB` with `CONFIG_MINI_OS_SLAB_512`) and automatically routes small `mini_os_malloc()` / `mini_os_free()` requests (`16..MINI_OS_SLAB_MAX_BYTES`) without manual initialization, falling back to the dynamic heap when full.
+  - Standalone `mini_os_slab_t` API (`mini_os_slab_init()` / `deinit()` / `alloc[_isr]()` / `free[_isr]()` / `used()` / `peak()` / `reset_peak()`): lets applications build independent static slabs over caller-supplied buffers (`slot_size == 0` for multi-class pages or `slot_size > 0` for uniform fixed-size slots) even when `CONFIG_MINI_OS_SLAB_STATIC` is off, and strips cleanly with `--gc-sections` when uncalled.
+  - Benchmark data & object footprints across modes: see [memory_benchmark.md](memory_benchmark.md).
 - **Standalone bare-metal reuse & SMP/ISR safety**: `memory.c` has no scheduler dependency and can back bare-metal `mini_malloc`/`mini_calloc`/`mini_free` via `CONFIG_OS_BARE_MINI_OS_MEM`, initializing lazily on first allocation (`mini_os_heap_ensure_init()`). Pool and heap lists use `mini_os_lock_enter/exit` (collapsing to `mini_os_irq_save/restore` on single-core, and SMP IRQ-masked spinlocks under `MINI_OS_SMP = 1`), safe from ISRs once initialized in startup/thread context.
 
 ---
@@ -282,11 +299,12 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_DEFAULT_SYSTICK` | `int` / `1000` | Tick rate in Hz |
 | `MINI_OS_CPU_CLOCK_HZ` | `int` / `72000000` | CPU clock in Hz for SysTick reload calculation |
 | `MINI_OS_TICK_WHEEL_OPT` | `bool` / `y` | 31-slot Mersenne prime sorted `expire_tick` wheel + Tickless & policy APIs (`n` = classic pow2 `round` wheel) |
+| `MINI_OS_TICKLESS_IDLE` (+ `_MIN_TICKS`, `_MAX_TICKS`, `_STOP_COMP_CYCLES`) | `bool` / `n` | Single-core automatic Tickless low-power WFI (`MINI_OS_SMP=0 && MINI_OS_TICK_WHEEL_OPT=1`; `MIN_TICKS=2`, `MAX_TICKS=0`, `STOP_COMP_CYCLES=0`) |
 | `MINI_OS_TICK_WHEEL` | `int` / `32` | Thread/timer wheel slots when `MINI_OS_TICK_WHEEL_OPT=n` (power of two; fixed at `31` when `OPT=y`) |
 | `MINI_OS_TIMER_DEFER_THRESHOLD` | `int` / `4` | Bucket load threshold triggering `+1` slot deferral in `DEFER` timers (`depends on MINI_OS_TICK_WHEEL_OPT`) |
 | `MINI_OS_TIMER_SCATTER_MAX` | `int` / `31` | Default max startup phase-scatter window in ticks (`depends on MINI_OS_TICK_WHEEL_OPT`) |
 | `MINI_OS_THREAD_MIN_STACK_SIZE` | `int` / `256` | Minimum thread stack size in bytes |
-| `MINI_OS_DEFAULT_IDLE_STACK_SIZE` | `int` / `256` | Idle thread stack size in bytes |
+| `MINI_OS_DEFAULT_IDLE_STACK_SIZE` | `int` / `256` (`512` if Tickless) | Idle thread stack size in bytes |
 | `MINI_OS_TIMER` | `bool` / `n` | Software timer module (`src/timer.c` and SysTick hook omitted when `n`) |
 | `MINI_OS_TIMER_THREAD_STACK_SIZE` | `int` / `512` | `SOFT` timer thread stack (≥ min stack, 8-byte aligned; depends on `MINI_OS_TIMER`) |
 | `MINI_OS_TIME_SLICE` (+ `_DEFAULT_TIME_SLICE`) | `bool` / `n` (`y` + `5` on SMP) | Same-priority round-robin time slicing (uniform default quantum when SMP is on) |
@@ -305,6 +323,8 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_SMP` (+ `_CPU_NUM`, `_MIGRATE_COOLDOWN_TICKS`, `_DL_MIGRATE_THRESHOLD_PCT`) | `bool` / `n` | Symmetric multi-core scheduler (`CPU_NUM` `2..32`, idle pull, cooldown & DL threshold) |
 | `MINI_OS_SMP_PER_CORE_SYSTICK` / `_CACHE_COHERENT` | `bool` / `y` | Secondary local SysTick (else Core 0 `IPI_OP_TICK`) and hardware D-cache coherency flag (`n` = M7 explicit flush/inv) |
 | `MINI_OS_WAIT_LOCK_BUCKETS` | `int` / `16` | Power-of-2 static spinlock stripe count for waitlists & ACLs on SMP |
+| `OPEN_SLAB` / `MINI_OS_OPEN_BM_MAX_BYTES` | `bool` / `n`, `int` / `128` | Dynamic 16 B-quantum dual-bitmap 1 KiB page zone (`1..MAX_BYTES`, zero upfront pre-carving) |
+| `MINI_OS_SLAB_STATIC` / `_STATIC_SIZE` | `bool` / `n`, `int` / `5120` | Built-in `.bss` static slab (`0 B` when disabled; auto-sized and wired into `mini_os_malloc/free`, `6144` when `SLAB_512`) |
 | `ARCH` | *(derived)* | Core ID (`0`=M0/M0+, `1`=M3, `2`=M4, `3`=M7) derived from `PLATFORM_ARM_*`; **do not set manually** |
 
 ---
@@ -425,7 +445,7 @@ cd lib/mini-os
 cmake --preset Debug
 cmake --build --preset Debug
 
-./test/qemu/run.sh   # Single-core Cortex-M7 kernel suite (11 phases, 225 checks)
+./test/qemu/run.sh   # Single-core Cortex-M7 kernel suite (11 phases, 236 checks)
 ./test/smp/run.sh    # 4-core Cortex-M7 Renode SMP suite (12 cases, 45 checks)
 ```
 
@@ -435,6 +455,7 @@ Without a parent `.config`, optional modules (`event.c`, `timer.c`, `permission.
 
 ## Related Documents
 
+- [memory_benchmark.md](memory_benchmark.md) — memory allocator fragmentation, throughput, and Cortex-M `.bss` footprint benchmarks
 - [memory_footprint.md](../../../docs/en/memory_footprint.md) — four-backend memory benchmark (§4)
 - [backend_switching.md](../../../docs/en/backend_switching.md) — OS backend switching and semantic differences
 - [fast_path.md](../../../docs/en/fast_path.md) — `HARD` timer and ISR callback constraints

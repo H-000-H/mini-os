@@ -48,6 +48,15 @@ void mini_os_sev(void);
 /** @brief Enter low-power wait-for-interrupt (`wfi`). */
 void mini_os_wfi(void);
 
+/** @brief Atomically mask all maskable exceptions via `PRIMASK` (even under `BASEPRI`) and return prior `PRIMASK`. */
+mini_os_uint32_t mini_os_primask_save(void);
+
+/** @brief Restore saved `PRIMASK` register followed by `isb`. */
+void mini_os_primask_restore(mini_os_uint32_t primask);
+
+/** @brief Synchronize data accesses (`dsb`), enter low-power wait-for-interrupt (`wfi`), and flush pipeline (`isb`). */
+void mini_os_sleep_wfi(void);
+
 /** @brief Spin-wait hint (`yield`). */
 void mini_os_pause(void);
 

@@ -1946,7 +1946,11 @@ MINI_OS_WEAK mini_os_err_t mini_os_thread_idle_hook(idle_hook_t hook, void* para
             continue;
         }
 #endif
+#if MINI_OS_TICKLESS_IDLE
+        mini_os_tickless_idle_sleep();
+#else
         mini_os_wfi();
+#endif
     }
     return MINI_OS_OK;
 }

@@ -416,6 +416,73 @@ mini_os_uint32_t mini_os_tickless_next_delta(void);
  * @param[in] elapsed_ticks Ticks elapsed in hardware low-power timer (handles early, exact, or overslept wakeups)
  */
 void mini_os_tickless_step(mini_os_uint32_t elapsed_ticks);
+
+/** @brief Result returned by a board low-power sleep entry hook/callback. */
+typedef enum
+{
+    MINI_OS_LP_SLEEP_FALLBACK = 0, /**< Board hook did not enter deep sleep; run built-in SysTick Tickless WFI */
+    MINI_OS_LP_SLEEP_HANDLED  = 1, /**< Board hook slept cleanly and wrote *out_elapsed_ticks */
+    MINI_OS_LP_SLEEP_ABORT    = 2  /**< Board vetoed tick suppression; fall back to normal WFI */
+} mini_os_lp_sleep_result_t;
+
+/** @brief Optional runtime board low-power sleep hooks (overrides weak defaults when non-NULL). */
+typedef struct mini_os_lp_ops
+{
+    mini_os_lp_sleep_result_t (*enter)(mini_os_uint32_t expected_ticks, mini_os_uint32_t* out_elapsed_ticks, void* param);
+    void (*exit)(mini_os_uint32_t elapsed_ticks, void* param);
+    void* param;
+} mini_os_lp_ops_t;
+
+/** @brief Cumulative counters for single-core Tickless Idle low-power operation. */
+typedef struct mini_os_lp_stats
+{
+    mini_os_uint32_t tickless_entries;  /**< Built-in SysTick Tickless sleeps entered */
+    mini_os_uint32_t custom_entries;    /**< Board deep-sleep handler invocations (MINI_OS_LP_SLEEP_HANDLED) */
+    mini_os_uint32_t wfi_fallbacks;     /**< Plain WFI loops (wake lock held, abort, or delta < MIN_TICKS) */
+    mini_os_uint32_t early_wakeups;     /**< SysTick Tickless sleeps woken early by external/peripheral IRQ */
+    mini_os_uint32_t total_slept_ticks; /**< Total kernel ticks compensated via Tickless sleep */
+} mini_os_lp_stats_t;
+
+#if MINI_OS_TICKLESS_IDLE
+/** @brief Register or clear runtime board low-power sleep callbacks (`MINI_OS_NULL` resets). */
+mini_os_err_t mini_os_lp_set_ops(const mini_os_lp_ops_t* ops);
+
+/**
+ * @brief Weak board hook invoked before built-in SysTick Tickless sleep (runs with `PRIMASK = 1`).
+ * @param[in]  expected_ticks    Ticks until earliest scheduled wakeup (`MINI_OS_UINT32_MAX` if none)
+ * @param[out] out_elapsed_ticks Elapsed ticks measured by board timer when returning `MINI_OS_LP_SLEEP_HANDLED`
+ * @return Sleep disposition (`FALLBACK`, `HANDLED`, or `ABORT`)
+ */
+mini_os_lp_sleep_result_t mini_os_lp_enter_sleep(mini_os_uint32_t expected_ticks, mini_os_uint32_t* out_elapsed_ticks);
+
+/**
+ * @brief Weak board hook invoked on wakeup after kernel time compensation (`PRIMASK = 1`).
+ * @param[in] elapsed_ticks Kernel ticks advanced during this sleep cycle
+ */
+void mini_os_lp_exit_sleep(mini_os_uint32_t elapsed_ticks);
+
+/** @brief Increment atomic wake-lock count to inhibit Tickless sleep while peripherals/DMA are active (ISR-safe). */
+mini_os_err_t mini_os_lp_wake_lock(void);
+
+/** @brief Decrement atomic wake-lock count (ISR-safe). Returns MINI_OS_ERR_INVAL if count is already 0. */
+mini_os_err_t mini_os_lp_wake_unlock(void);
+
+/** @brief Return current active wake-lock reference count. */
+mini_os_uint32_t mini_os_lp_wake_lock_count(void);
+
+/** @brief Copy cumulative Tickless Idle statistics into @p out_stats. */
+mini_os_err_t mini_os_lp_get_stats(mini_os_lp_stats_t* out_stats);
+
+/** @brief Reset cumulative Tickless Idle counters to zero. */
+mini_os_err_t mini_os_lp_reset_stats(void);
+
+/** @brief Kernel idle hook entry: perform single-core Tickless low-power sleep cleanly. */
+void mini_os_tickless_idle_sleep(void);
+#else
+MINI_OS_STATIC_INLINE mini_os_err_t    mini_os_lp_wake_lock(void) { return MINI_OS_OK; }
+MINI_OS_STATIC_INLINE mini_os_err_t    mini_os_lp_wake_unlock(void) { return MINI_OS_OK; }
+MINI_OS_STATIC_INLINE mini_os_uint32_t mini_os_lp_wake_lock_count(void) { return 0u; }
+#endif /* MINI_OS_TICKLESS_IDLE */
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 
 #if MINI_OS_THREAD_DEADLINE

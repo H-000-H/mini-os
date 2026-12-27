@@ -2298,11 +2298,35 @@ static void mini_os_tick_core_locked(mini_os_uint32_t core, mini_os_bool_t advan
 #endif
 }
 
+#if MINI_OS_TICKLESS_IDLE
+static mini_os_uint32_t s_tickless_pending_ticks = 0u;
+#endif
+
 void mini_os_systick_handler(void)
 {
-    mini_os_uint32_t core = mini_os_cpu_id();
-    mini_os_irq_t    irq_level = mini_os_sched_lock_enter_core(core);
-    mini_os_bool_t   is_primary = (mini_os_bool_t)(core == 0u);
+    mini_os_uint32_t core;
+    mini_os_irq_t    irq_level;
+    mini_os_bool_t   is_primary;
+
+#if MINI_OS_TICKLESS_IDLE
+    {
+        mini_os_uint32_t primask = mini_os_primask_save();
+        mini_os_uint32_t pending = s_tickless_pending_ticks;
+
+        if (pending > 0u)
+        {
+            s_tickless_pending_ticks = 0u;
+            mini_os_primask_restore(primask);
+            mini_os_tickless_step(pending);
+            return;
+        }
+        mini_os_primask_restore(primask);
+    }
+#endif
+
+    core = mini_os_cpu_id();
+    irq_level = mini_os_sched_lock_enter_core(core);
+    is_primary = (mini_os_bool_t)(core == 0u);
 
     mini_os_tick_core_locked(core, is_primary, &irq_level);
     mini_os_sched_lock_exit_core(core, irq_level);
@@ -2330,12 +2354,47 @@ void mini_os_systick_handler(void)
 }
 
 #if MINI_OS_TICK_WHEEL_OPT
+#if MINI_OS_THREAD_DEADLINE
+/* Return ticks until earliest live SCHED_DEADLINE period boundary on cpu (MINI_OS_UINT32_MAX if none). Caller holds core sched lock. */
+static mini_os_uint32_t mini_os_dl_next_deadline_delta_locked(const mini_os_cpu_sched_t* cpu, mini_os_uint32_t now)
+{
+    const mini_os_list_t* node;
+    mini_os_uint32_t      best = MINI_OS_UINT32_MAX;
+
+    for (node = cpu->dl_all_list.next; node != &cpu->dl_all_list; node = node->next)
+    {
+        const mini_os_thread_t* thread = mini_os_container_of(node, mini_os_thread_t, dl_all_node);
+        mini_os_int32_t         diff;
+        mini_os_uint32_t        rem;
+
+        if (thread->sched_policy != MINI_OS_SCHED_DEADLINE ||
+            thread->state == MINI_OS_THREAD_STATE_INVALID || thread->state == MINI_OS_THREAD_STATE_TERMINATED)
+            continue;
+        diff = (mini_os_int32_t)(thread->dl_deadline_time - (mini_os_tick_t)now);
+        rem = (diff <= 0) ? 0u : (mini_os_uint32_t)diff;
+        if (rem < best)
+            best = rem;
+    }
+    return best;
+}
+#endif
+
 mini_os_uint32_t mini_os_tickless_next_delta(void)
 {
     mini_os_uint32_t     core = mini_os_cpu_id();
     mini_os_irq_t        irq = mini_os_sched_lock_enter_core(core);
     mini_os_cpu_sched_t* cpu = &g_cpu_sched[core];
-    mini_os_uint32_t     delta = mini_os_wheel_next_expire_delta_locked(cpu, MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE));
+    mini_os_uint32_t     now = MINI_OS_ATOMIC_LOAD(&g_global_tick, MINI_OS_ACQUIRE);
+    mini_os_uint32_t     delta = mini_os_wheel_next_expire_delta_locked(cpu, now);
+
+#if MINI_OS_THREAD_DEADLINE
+    {
+        mini_os_uint32_t dl_delta = mini_os_dl_next_deadline_delta_locked(cpu, now);
+
+        if (dl_delta < delta)
+            delta = dl_delta;
+    }
+#endif
 
     mini_os_sched_lock_exit_core(core, irq);
 
@@ -2382,6 +2441,264 @@ void mini_os_tickless_step(mini_os_uint32_t elapsed_ticks)
 
     (void)mini_os_schedule_yield_isr();
 }
+
+#if MINI_OS_TICKLESS_IDLE
+static mini_os_uint32_t        s_systick_reload_cycles = 0u;
+static mini_os_uint32_t        s_subtick_cycles = 0u;
+static mini_os_atomic_uint32_t s_lp_wake_locks = 0u;
+static mini_os_lp_ops_t        s_lp_ops = {MINI_OS_NULL, MINI_OS_NULL, MINI_OS_NULL};
+static mini_os_lp_stats_t      s_lp_stats = {0u, 0u, 0u, 0u, 0u};
+
+/* Commit post-sleep clock restore and defer tickless advance to genuine SysTick ISR context. */
+static void mini_os_tickless_finish_sleep(mini_os_uint32_t elapsed, mini_os_uint32_t primask)
+{
+    s_lp_stats.total_slept_ticks += elapsed;
+    mini_os_lp_exit_sleep(elapsed);
+    if (elapsed > 0u)
+    {
+        s_tickless_pending_ticks += elapsed;
+        MINI_OS_SCB_ICSR = MINI_OS_SCB_ICSR_PENDSTSET;
+    }
+    mini_os_primask_restore(primask);
+}
+
+mini_os_err_t mini_os_lp_set_ops(const mini_os_lp_ops_t* ops)
+{
+    mini_os_uint32_t primask = mini_os_primask_save();
+
+    if (ops != MINI_OS_NULL)
+        s_lp_ops = *ops;
+    else
+    {
+        s_lp_ops.enter = MINI_OS_NULL;
+        s_lp_ops.exit = MINI_OS_NULL;
+        s_lp_ops.param = MINI_OS_NULL;
+    }
+    mini_os_primask_restore(primask);
+    return MINI_OS_OK;
+}
+
+MINI_OS_WEAK mini_os_lp_sleep_result_t mini_os_lp_enter_sleep(mini_os_uint32_t expected_ticks, mini_os_uint32_t* out_elapsed_ticks)
+{
+    if (s_lp_ops.enter != MINI_OS_NULL)
+        return s_lp_ops.enter(expected_ticks, out_elapsed_ticks, s_lp_ops.param);
+    (void)expected_ticks;
+    (void)out_elapsed_ticks;
+    return MINI_OS_LP_SLEEP_FALLBACK;
+}
+
+MINI_OS_WEAK void mini_os_lp_exit_sleep(mini_os_uint32_t elapsed_ticks)
+{
+    if (s_lp_ops.exit != MINI_OS_NULL)
+        s_lp_ops.exit(elapsed_ticks, s_lp_ops.param);
+    else
+        (void)elapsed_ticks;
+}
+
+mini_os_err_t mini_os_lp_wake_lock(void)
+{
+    mini_os_uint32_t cur = MINI_OS_ATOMIC_LOAD(&s_lp_wake_locks, MINI_OS_RELAXED);
+
+    for (;;)
+    {
+        if (cur == MINI_OS_UINT32_MAX)
+            return MINI_OS_ERR_NOMEM;
+        if (MINI_OS_ATOMIC_CAS(&s_lp_wake_locks, &cur, cur + 1u, MINI_OS_ACQ_REL, MINI_OS_RELAXED))
+            return MINI_OS_OK;
+    }
+}
+
+mini_os_err_t mini_os_lp_wake_unlock(void)
+{
+    mini_os_uint32_t cur = MINI_OS_ATOMIC_LOAD(&s_lp_wake_locks, MINI_OS_RELAXED);
+
+    for (;;)
+    {
+        if (cur == 0u)
+            return MINI_OS_ERR_INVAL;
+        if (MINI_OS_ATOMIC_CAS(&s_lp_wake_locks, &cur, cur - 1u, MINI_OS_ACQ_REL, MINI_OS_RELAXED))
+            return MINI_OS_OK;
+    }
+}
+
+mini_os_uint32_t mini_os_lp_wake_lock_count(void) { return MINI_OS_ATOMIC_LOAD(&s_lp_wake_locks, MINI_OS_ACQUIRE); }
+
+mini_os_err_t mini_os_lp_get_stats(mini_os_lp_stats_t* out_stats)
+{
+    mini_os_uint32_t primask;
+
+    if (out_stats == MINI_OS_NULL)
+        return MINI_OS_ERR_INVAL;
+    primask = mini_os_primask_save();
+    *out_stats = s_lp_stats;
+    mini_os_primask_restore(primask);
+    return MINI_OS_OK;
+}
+
+mini_os_err_t mini_os_lp_reset_stats(void)
+{
+    mini_os_uint32_t primask = mini_os_primask_save();
+
+    s_lp_stats.tickless_entries = 0u;
+    s_lp_stats.custom_entries = 0u;
+    s_lp_stats.wfi_fallbacks = 0u;
+    s_lp_stats.early_wakeups = 0u;
+    s_lp_stats.total_slept_ticks = 0u;
+    mini_os_primask_restore(primask);
+    return MINI_OS_OK;
+}
+
+/* Single-core automatic Tickless low-power sleep invoked from Idle thread. */
+void mini_os_tickless_idle_sleep(void)
+{
+    mini_os_uint32_t          primask = mini_os_primask_save();
+    mini_os_cpu_sched_t*      cpu = &g_cpu_sched[0];
+    mini_os_uint32_t          expected_ticks;
+    mini_os_uint32_t          custom_elapsed = 0u;
+    mini_os_lp_sleep_result_t res;
+    mini_os_uint32_t          reload_1tick;
+    mini_os_uint32_t          max_ticks;
+    mini_os_uint32_t          sleep_ticks;
+    mini_os_uint32_t          ctrl;
+    mini_os_uint32_t          base_ctrl;
+    mini_os_uint32_t          v_now;
+    mini_os_uint32_t          sub_spent;
+    mini_os_uint64_t          full_span;
+    mini_os_uint64_t          credit;
+    mini_os_uint32_t          target_cycles;
+    mini_os_uint32_t          prog_reload;
+    mini_os_uint32_t          comp;
+    mini_os_uint32_t          wake_ctrl;
+    mini_os_uint32_t          v_after;
+    mini_os_uint32_t          elapsed = 0u;
+
+    /* Abort immediately without WFI if any higher-priority thread or PendSV became pending. */
+    if (cpu->runnable_count > 0u ||
+#if MINI_OS_THREAD_DEADLINE
+        mini_os_list_is_empty(&cpu->dl_ready_list) == MINI_OS_FALSE ||
+#endif
+        (MINI_OS_SCB_ICSR & MINI_OS_SCB_ICSR_PENDSVSET) != 0u)
+    {
+        mini_os_primask_restore(primask);
+        return;
+    }
+
+    if (MINI_OS_ATOMIC_LOAD(&s_lp_wake_locks, MINI_OS_ACQUIRE) > 0u)
+    {
+        s_lp_stats.wfi_fallbacks++;
+        mini_os_sleep_wfi();
+        mini_os_primask_restore(primask);
+        return;
+    }
+
+    expected_ticks = mini_os_tickless_next_delta();
+#if MINI_OS_TICKLESS_MAX_TICKS > 0u
+    if (expected_ticks > (mini_os_uint32_t)MINI_OS_TICKLESS_MAX_TICKS)
+        expected_ticks = (mini_os_uint32_t)MINI_OS_TICKLESS_MAX_TICKS;
+#endif
+    if (expected_ticks < (mini_os_uint32_t)MINI_OS_TICKLESS_MIN_TICKS)
+    {
+        s_lp_stats.wfi_fallbacks++;
+        mini_os_sleep_wfi();
+        mini_os_primask_restore(primask);
+        return;
+    }
+
+    res = mini_os_lp_enter_sleep(expected_ticks, &custom_elapsed);
+    if (res == MINI_OS_LP_SLEEP_ABORT)
+    {
+        s_lp_stats.wfi_fallbacks++;
+        mini_os_sleep_wfi();
+        mini_os_primask_restore(primask);
+        return;
+    }
+    if (res == MINI_OS_LP_SLEEP_HANDLED)
+    {
+        s_lp_stats.custom_entries++;
+        mini_os_tickless_finish_sleep(custom_elapsed, primask);
+        return;
+    }
+
+    reload_1tick = s_systick_reload_cycles;
+    if (reload_1tick == 0u)
+    {
+        reload_1tick = (MINI_OS_SYSTICK_RELOAD & 0x00FFFFFFu) + 1u;
+        s_systick_reload_cycles = reload_1tick;
+    }
+    max_ticks = (reload_1tick > 0u) ? (0x00FFFFFFu / reload_1tick) : 0u;
+    if (max_ticks < (mini_os_uint32_t)MINI_OS_TICKLESS_MIN_TICKS)
+    {
+        s_lp_stats.wfi_fallbacks++;
+        mini_os_sleep_wfi();
+        mini_os_primask_restore(primask);
+        return;
+    }
+    sleep_ticks = (expected_ticks > max_ticks) ? max_ticks : expected_ticks;
+
+    /* Freeze SysTick and check COUNTFLAG / PENDSTSET so a boundary rollover is never lost. */
+    ctrl = MINI_OS_SYSTICK_CTRL;
+    base_ctrl = ctrl & ~MINI_OS_SYSTICK_CTRL_COUNTFLAG;
+    MINI_OS_SYSTICK_CTRL = base_ctrl & ~MINI_OS_SYSTICK_CTRL_ENABLE;
+    v_now = MINI_OS_SYSTICK_VAL & 0x00FFFFFFu;
+
+    if ((ctrl & MINI_OS_SYSTICK_CTRL_COUNTFLAG) != 0u || (MINI_OS_SCB_ICSR & MINI_OS_SCB_ICSR_PENDSTSET) != 0u)
+    {
+        MINI_OS_SYSTICK_CTRL = base_ctrl | MINI_OS_SYSTICK_CTRL_ENABLE;
+        s_lp_stats.wfi_fallbacks++;
+        mini_os_primask_restore(primask);
+        return;
+    }
+
+    sub_spent = (v_now > 0u && v_now <= reload_1tick) ? (reload_1tick - v_now) : 0u;
+    full_span = (mini_os_uint64_t)sleep_ticks * (mini_os_uint64_t)reload_1tick;
+    credit = (mini_os_uint64_t)sub_spent + (mini_os_uint64_t)s_subtick_cycles;
+    if (credit >= full_span)
+        credit = full_span - 1u;
+
+    target_cycles = (mini_os_uint32_t)(full_span - credit);
+    comp = (mini_os_uint32_t)MINI_OS_TICKLESS_STOP_COMP_CYCLES;
+    if (target_cycles > comp + 1u)
+        target_cycles -= comp;
+    else
+        target_cycles = 1u;
+    prog_reload = target_cycles - 1u;
+
+    MINI_OS_SYSTICK_RELOAD = prog_reload;
+    MINI_OS_SYSTICK_VAL = 0u;
+    MINI_OS_SYSTICK_CTRL = base_ctrl | MINI_OS_SYSTICK_CTRL_ENABLE;
+
+    mini_os_sleep_wfi();
+
+    wake_ctrl = MINI_OS_SYSTICK_CTRL;
+    MINI_OS_SYSTICK_CTRL = base_ctrl & ~MINI_OS_SYSTICK_CTRL_ENABLE;
+    v_after = MINI_OS_SYSTICK_VAL & 0x00FFFFFFu;
+
+    if ((wake_ctrl & MINI_OS_SYSTICK_CTRL_COUNTFLAG) != 0u || (MINI_OS_SCB_ICSR & MINI_OS_SCB_ICSR_PENDSTSET) != 0u)
+    {
+        mini_os_uint32_t wrap_past = (v_after > 0u && v_after <= prog_reload) ? (prog_reload - v_after + 1u) : 0u;
+
+        elapsed = sleep_ticks;
+        s_subtick_cycles = wrap_past % reload_1tick;
+    }
+    else
+    {
+        mini_os_uint32_t actual_rem = (v_after <= prog_reload) ? v_after : prog_reload;
+        mini_os_uint64_t completed = (full_span > (mini_os_uint64_t)actual_rem) ? (full_span - (mini_os_uint64_t)actual_rem) : 0u;
+
+        s_lp_stats.early_wakeups++;
+        elapsed = (mini_os_uint32_t)(completed / (mini_os_uint64_t)reload_1tick);
+        s_subtick_cycles = (mini_os_uint32_t)(completed % (mini_os_uint64_t)reload_1tick);
+    }
+
+    MINI_OS_SCB_ICSR = MINI_OS_SCB_ICSR_PENDSTCLR;
+    MINI_OS_SYSTICK_RELOAD = reload_1tick - 1u;
+    MINI_OS_SYSTICK_VAL = 0u;
+    MINI_OS_SYSTICK_CTRL = base_ctrl | MINI_OS_SYSTICK_CTRL_ENABLE;
+
+    s_lp_stats.tickless_entries++;
+    mini_os_tickless_finish_sleep(elapsed, primask);
+}
+#endif /* MINI_OS_TICKLESS_IDLE */
 #endif /* MINI_OS_TICK_WHEEL_OPT */
 
 #if MINI_OS_LONG_TIME
@@ -2424,6 +2741,12 @@ MINI_OS_WEAK void mini_os_systick_init(mini_os_uint32_t ticks_per_ms)
         ticks_per_ms = 1000u / MINI_OS_DEFAULT_SYSTICK;
 
     reload = (MINI_OS_CPU_CLOCK_HZ / 1000u) * ticks_per_ms;
+    if (reload == 0u)
+        reload = 1u;
+#if MINI_OS_TICKLESS_IDLE
+    s_systick_reload_cycles = reload;
+    s_subtick_cycles = 0u;
+#endif
 
     MINI_OS_SYSTICK_RELOAD = reload - 1u;
     MINI_OS_SYSTICK_VAL = 0u;
