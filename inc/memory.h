@@ -253,6 +253,78 @@ void* mini_os_calloc(mini_os_size_t count, mini_os_size_t size);
 /** @brief Return O(1) free freelist bytes in the global heap (0 if not ready). */
 mini_os_size_t mini_os_heap_free_space(void);
 
+/** @brief Diagnostic snapshot returned by mini_os_memory_check_ex() (`MINI_OS_MEM_DEBUG = 1`). */
+typedef struct mini_os_mem_check_info
+{
+    mini_os_uint32_t segs_checked;  /**< Registered physical segments walked */
+    mini_os_uint32_t alloc_blocks;  /**< Allocated user blocks verified (freelist + bitmap) */
+    mini_os_uint32_t free_blocks;   /**< Free freelist blocks verified */
+    mini_os_uint32_t bm_pages;      /**< Active 1 KiB bitmap pages verified */
+    mini_os_size_t   free_bytes;    /**< Total free bytes accumulated from physical walk */
+    const void*      corrupt_addr;  /**< Offending block/page/payload pointer on failure */
+} mini_os_mem_check_info_t;
+
+/**
+ * @brief Walk all physical segments, bins, footers, magic words, tail canaries, and bitmap pages of @p pool.
+ * @return MINI_OS_OK, MINI_OS_ERR_CORRUPT, MINI_OS_ERR_INVAL, or MINI_OS_ERR_NOTSUPP (`MINI_OS_MEM_DEBUG == 0`).
+ */
+mini_os_err_t mini_os_memory_check(const mini_os_memory_t* pool);
+
+/** @brief Detailed variant of mini_os_memory_check() populating optional @p out_info. */
+mini_os_err_t mini_os_memory_check_ex(const mini_os_memory_t* pool, mini_os_mem_check_info_t* out_info);
+
+/**
+ * @brief Verify @p slab freelist chains, cookies, alignment, and accounting invariants.
+ * @return MINI_OS_OK, MINI_OS_ERR_CORRUPT, MINI_OS_ERR_INVAL, or MINI_OS_ERR_NOTSUPP (`MINI_OS_MEM_DEBUG == 0`).
+ */
+mini_os_err_t mini_os_slab_check(const mini_os_slab_t* slab);
+
+/** @brief Verify global kernel heap (and built-in static slab when enabled). */
+mini_os_err_t mini_os_heap_check(void);
+
+/** @brief Live allocation metadata captured when `MINI_OS_MEM_TRACE = 1`. */
+typedef struct mini_os_mem_trace_entry
+{
+    const void*      ptr;                                /**< Allocated payload pointer */
+    const void*      pool;                               /**< Owning pool or slab handle */
+    mini_os_size_t   req_size;                           /**< User requested byte count */
+    mini_os_size_t   callers[MINI_OS_MEM_TRACE_DEPTH];   /**< Captured caller PC chain (`[0]` = direct caller LR) */
+    mini_os_size_t   owner;                              /**< Owner thread pointer (`0` in ISR / bare-metal) */
+    mini_os_uint32_t tick;                               /**< Allocation OS tick (`0` in bare-metal) */
+    mini_os_uint16_t seq;                                /**< Wrapping allocation sequence number */
+    mini_os_uint8_t  depth;                              /**< Valid frame count in `callers[]` */
+    mini_os_uint8_t  core_id;                            /**< Core ID where allocation occurred */
+} mini_os_mem_trace_entry_t;
+
+/** @brief Trace table summary counters (`MINI_OS_MEM_TRACE = 1`). */
+typedef struct mini_os_mem_trace_stats
+{
+    mini_os_uint32_t live_count;    /**< Active tracked live allocations */
+    mini_os_uint32_t peak_count;    /**< Peak tracked live count */
+    mini_os_uint32_t total_allocs;  /**< Cumulative traced allocations */
+    mini_os_uint32_t total_frees;   /**< Cumulative traced frees */
+    mini_os_uint32_t dropped_count; /**< Allocations skipped due to table capacity */
+    mini_os_size_t   live_bytes;    /**< Sum of requested user bytes across live entries */
+} mini_os_mem_trace_stats_t;
+
+/** @brief Callback invoked once per live traced entry by mini_os_mem_trace_dump(). */
+typedef void (*mini_os_mem_trace_iter_cb)(const mini_os_mem_trace_entry_t* entry, void* arg);
+
+/** @brief Read global allocation trace summary counters (`MINI_OS_ERR_NOTSUPP` when trace is off). */
+mini_os_err_t mini_os_mem_trace_stats_get(mini_os_mem_trace_stats_t* out_stats);
+
+/** @brief Lookup trace record for live pointer @p ptr (`MINI_OS_OK` or `MINI_OS_ERR_NODEV` / `_NOTSUPP`). */
+mini_os_err_t mini_os_mem_trace_find(const void* ptr, mini_os_mem_trace_entry_t* out_entry);
+
+/**
+ * @brief Iterate live trace entries (optionally filtered by @p pool_filter, `MINI_OS_NULL` for all).
+ * @return Number of entries passed to @p cb (`cb` executes outside trace lock).
+ */
+mini_os_uint32_t mini_os_mem_trace_dump(const void* pool_filter, mini_os_mem_trace_iter_cb cb, void* arg);
+
+/** @brief Clear all trace records and counters. */
+mini_os_err_t mini_os_mem_trace_reset(void);
+
 #if defined(__cplusplus)
 }
 #endif

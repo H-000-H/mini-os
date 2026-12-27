@@ -133,6 +133,56 @@
 #define MINI_OS_SLAB_CHECK_SIZE 0 /**< 0 = disabled */
 #endif
 
+/* On-demand heap/pool/slab physical-chain integrity verification & tail canary (`0` = compiled out). */
+#ifdef CONFIG_MINI_OS_MEM_DEBUG
+#define MINI_OS_MEM_DEBUG CONFIG_MINI_OS_MEM_DEBUG
+#elif defined(MINI_OS_MEM_DEBUG)
+/* external override */
+#else
+#define MINI_OS_MEM_DEBUG 0
+#endif
+
+#ifdef CONFIG_MINI_OS_MEM_DEBUG_TAIL
+#define MINI_OS_MEM_DEBUG_TAIL CONFIG_MINI_OS_MEM_DEBUG_TAIL
+#elif defined(MINI_OS_MEM_DEBUG_TAIL)
+/* external override */
+#else
+#define MINI_OS_MEM_DEBUG_TAIL MINI_OS_MEM_DEBUG
+#endif
+
+/* Allocation caller-trace & leak tracking table (`0` = zero .bss/.text overhead). */
+#ifdef CONFIG_MINI_OS_MEM_TRACE
+#define MINI_OS_MEM_TRACE CONFIG_MINI_OS_MEM_TRACE
+#elif defined(MINI_OS_MEM_TRACE)
+/* external override */
+#else
+#define MINI_OS_MEM_TRACE 0
+#endif
+
+#ifdef CONFIG_MINI_OS_MEM_TRACE_CAP
+#define MINI_OS_MEM_TRACE_CAP CONFIG_MINI_OS_MEM_TRACE_CAP
+#elif defined(MINI_OS_MEM_TRACE_CAP)
+/* external override */
+#else
+#define MINI_OS_MEM_TRACE_CAP 128u
+#endif
+
+#ifdef CONFIG_MINI_OS_MEM_TRACE_DEPTH
+#define MINI_OS_MEM_TRACE_DEPTH CONFIG_MINI_OS_MEM_TRACE_DEPTH
+#elif defined(MINI_OS_MEM_TRACE_DEPTH)
+/* external override */
+#else
+#define MINI_OS_MEM_TRACE_DEPTH 4u
+#endif
+
+#ifdef CONFIG_MINI_OS_MEM_TRACE_FLASH_SIZE
+#define MINI_OS_MEM_TRACE_FLASH_SIZE CONFIG_MINI_OS_MEM_TRACE_FLASH_SIZE
+#elif defined(MINI_OS_MEM_TRACE_FLASH_SIZE)
+/* external override */
+#else
+#define MINI_OS_MEM_TRACE_FLASH_SIZE 0u /**< Optional code span from MINI_OS_MPU_FLASH_BASE for Thumb BL/BLX verify */
+#endif
+
 /* Priority levels (multiple of 8, <= 32; 0 = highest, MINI_OS_PRIORITY - 1 = idle). */
 #ifdef CONFIG_MINI_OS_PRIORITY
 #define MINI_OS_PRIORITY CONFIG_MINI_OS_PRIORITY

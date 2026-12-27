@@ -78,6 +78,14 @@ mini_os_bool_t mini_os_port_in_isr(void);
 /** @brief Return the current hardware core index (`0 .. MINI_OS_CPU_NUM - 1`). */
 mini_os_uint32_t mini_os_port_core_id(void);
 
+/** @brief Read current active Stack Pointer (implemented in port.S). */
+mini_os_size_t mini_os_port_sp_get(void);
+
+#if MINI_OS_MEM_TRACE
+/** @brief Capture up to @p max_frames Thumb return PCs from current stack into @p frames. */
+mini_os_uint32_t mini_os_port_backtrace(mini_os_size_t* frames, mini_os_uint32_t max_frames, mini_os_size_t first_caller);
+#endif
+
 /** @brief Hardware doorbell: assert an inter-processor interrupt (IPI) on @p core_id. */
 void mini_os_port_ipi_trigger(mini_os_uint32_t core_id);
 

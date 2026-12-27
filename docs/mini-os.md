@@ -231,6 +231,9 @@ Implementation: `lib/mini-os/src/memory.c` and `inc/mem_heap.h`.
   - Standalone `mini_os_slab_t` API (`mini_os_slab_init()` / `deinit()` / `alloc[_isr]()` / `free[_isr]()` / `used()` / `peak()` / `reset_peak()`): lets applications build independent static slabs over caller-supplied buffers (`slot_size == 0` for multi-class pages or `slot_size > 0` for uniform fixed-size slots) even when `CONFIG_MINI_OS_SLAB_STATIC` is off, and strips cleanly with `--gc-sections` when uncalled.
   - Benchmark data & object footprints across modes: see [memory_benchmark.md](memory_benchmark.md).
 - **Standalone bare-metal reuse & SMP/ISR safety**: `memory.c` has no scheduler dependency and can back bare-metal `mini_malloc`/`mini_calloc`/`mini_free` via `CONFIG_OS_BARE_MINI_OS_MEM`, initializing lazily on first allocation (`mini_os_heap_ensure_init()`). Pool and heap lists use `mini_os_lock_enter/exit` (collapsing to `mini_os_irq_save/restore` on single-core, and SMP IRQ-masked spinlocks under `MINI_OS_SMP = 1`), safe from ISRs once initialized in startup/thread context.
+- **Optional diagnostics (`MINI_OS_MEM_DEBUG` & `MINI_OS_MEM_TRACE`, both default `0`)**:
+  - `MINI_OS_MEM_DEBUG`: enables on-demand physical-segment, bin-link, boundary-footer, magic, bitmap, and accounting verification (`mini_os_memory_check()` / `mini_os_memory_check_ex()`, `mini_os_slab_check()`, `mini_os_heap_check()`) plus optional 8-byte tail canary overrun checks (`MINI_OS_MEM_DEBUG_TAIL`, caught on `free` and `check` with `MINI_OS_ERR_CORRUPT`). Compiled out (`MINI_OS_ERR_NOTSUPP`) when `0`.
+  - `MINI_OS_MEM_TRACE`: enables a non-intrusive open-addressed allocation trace table (`mini_os_mem_trace_find()`, `mini_os_mem_trace_dump()`, `mini_os_mem_trace_stats_get()`, `mini_os_mem_trace_reset()`) recording direct caller `LR`, Cortex-M stack return PCs (`mini_os_port_backtrace()`), owner thread, tick, and size via weak hooks (`0 B` `.bss`/`.text` and zero scheduler coupling when off).
 
 ---
 
@@ -325,6 +328,8 @@ All options resolve through the three-tier chain in `inc/mini_config.h`:
 | `MINI_OS_WAIT_LOCK_BUCKETS` | `int` / `16` | Power-of-2 static spinlock stripe count for waitlists & ACLs on SMP |
 | `OPEN_SLAB` / `MINI_OS_OPEN_BM_MAX_BYTES` | `bool` / `n`, `int` / `128` | Dynamic 16 B-quantum dual-bitmap 1 KiB page zone (`1..MAX_BYTES`, zero upfront pre-carving) |
 | `MINI_OS_SLAB_STATIC` / `_STATIC_SIZE` | `bool` / `n`, `int` / `5120` | Built-in `.bss` static slab (`0 B` when disabled; auto-sized and wired into `mini_os_malloc/free`, `6144` when `SLAB_512`) |
+| `MINI_OS_MEM_DEBUG` / `_TAIL` | `bool` / `n` | On-demand physical/magic/bitmap integrity check & 8 B tail canary (`0 B` overhead when off) |
+| `MINI_OS_MEM_TRACE` (`_CAP`, `_DEPTH`, `_FLASH_SIZE`) | `bool` / `n` (`128`, `4`, `0`) | Non-intrusive allocation caller PC backtrace & leak table (`0 B` `.bss` when off) |
 | `ARCH` | *(derived)* | Core ID (`0`=M0/M0+, `1`=M3, `2`=M4, `3`=M7) derived from `PLATFORM_ARM_*`; **do not set manually** |
 
 ---

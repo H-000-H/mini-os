@@ -1964,3 +1964,22 @@ MINI_OS_WEAK void mini_os_thread_idle_create(void)
     for (c = 0u; c < (mini_os_uint32_t)MINI_OS_CPU_NUM; c++)
         s_idle_threads[c] = mini_os_thread_create_affinity(MINI_OS_IDLE_THREAD_NAME, MINI_OS_DEFAULT_IDLE_STACK_SIZE, MINI_OS_PRIORITY - 1, mini_os_thread_idle_entry, MINI_OS_NULL, (1u << c));
 }
+
+#if MINI_OS_MEM_TRACE
+mini_os_size_t mini_os_mem_trace_owner_get(void)
+{
+    if (mini_os_port_in_isr() != MINI_OS_FALSE)
+        return 0u;
+    return (mini_os_size_t)mini_os_current_thread;
+}
+
+mini_os_uint32_t mini_os_mem_trace_tick_get(void)
+{
+    mini_os_tick_t t = 0u;
+
+    (void)mini_os_get_tick(&t);
+    return (mini_os_uint32_t)t;
+}
+
+mini_os_uint32_t mini_os_mem_trace_core_get(void) { return mini_os_port_core_id(); }
+#endif

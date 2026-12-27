@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **On-Demand Memory Integrity Verification & Allocation Caller Trace (`MINI_OS_MEM_DEBUG`, `MINI_OS_MEM_TRACE`, default `0`, `inc/memory.h`, `src/memory.c`, `arch/arm/cortex-m/port/port.c`, `port.S`, `src/thread.c`)**:
+  - **`MINI_OS_MEM_DEBUG` (+ `_TAIL`)**: added `mini_os_memory_check[_ex]()`, `mini_os_slab_check()`, and `mini_os_heap_check()` to physically walk segments, headers, flags, boundary footers, bin lists, `OPEN_SLAB` bitmap pages, and `mini_os_slab_t` slots, plus optional 8-byte tail canary overrun checks returning `MINI_OS_ERR_CORRUPT` (`0 B` overhead when off).
+  - **`MINI_OS_MEM_TRACE` (+ `_CAP`, `_DEPTH`, `_FLASH_SIZE`)**: added an open-addressed backward-shift live-allocation table (`mini_os_mem_trace_stats_get()`, `mini_os_mem_trace_find()`, `mini_os_mem_trace_dump()`, `mini_os_mem_trace_reset()`) recording `__builtin_return_address(0)` caller PCs, Cortex-M `mini_os_port_backtrace()` return chains via `mini_os_port_sp_get()`, weak-hooked owner thread & tick, and pool-deinit cleanup (`0 B` `.bss` and zero scheduler coupling when off).
+
 - **Single-Core Tickless Idle Sleep (`MINI_OS_TICKLESS_IDLE`, `inc/schedule.h`, `src/schedule.c`, `src/thread.c`, `arch/arm/cortex-m/port/port.S`)**:
   - Added single-core low-power SysTick tickless sleep (`WFI`, `PENDSTSET` genuine ISR tick stepping, `MINI_OS_TICKLESS_MIN_TICKS` / `_MAX_TICKS` / `_STOP_COMP_CYCLES`), wake-lock reference counting (`mini_os_lp_lock()` / `mini_os_lp_unlock()`), and deep-sleep enter/exit board hooks (`mini_os_lp_set_hooks()`); increased default `MINI_OS_DEFAULT_IDLE_STACK_SIZE` to `512` B when enabled.
 

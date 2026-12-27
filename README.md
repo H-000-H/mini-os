@@ -70,6 +70,8 @@ Configuration switches resolve in three tiers: `CONFIG_<NAME>` (`mini-tree` Kcon
 | Hardware MPU sandbox, `SVC` gate & `MemManage` kill (M3/M4/M7) | `MINI_OS_MPU` | `0` |
 | Per-core lock-free MPSC bottom-half workqueue | `MINI_OS_WORKQUEUE` | `0` |
 | Dynamic 16 B-quantum bitmap pages / built-in static `.bss` slab | `CONFIG_OPEN_SLAB` / `CONFIG_MINI_OS_SLAB_STATIC` (+ `_SIZE`) | `off` |
+| Heap integrity walk & tail canary (`mini_os_memory_check` / `mini_os_heap_check`) | `MINI_OS_MEM_DEBUG` (+ `_TAIL`) | `0` |
+| Allocation caller trace & leak tracking (`mini_os_mem_trace_*`) | `MINI_OS_MEM_TRACE` (+ `_CAP` / `_DEPTH`) | `0` |
 
 > **CMake & `.config` Note**: `CMakeLists.txt` conditionally adds optional source files (`timer.c`, `event.c`, `permission.c`, `topic.c`, `mbox.c`, `mpu.c`, `workqueue.c`) from `.config` (`=y`). If `.config` exists and you toggle features solely via `-D`, include the matching `.c` files in your target.
 

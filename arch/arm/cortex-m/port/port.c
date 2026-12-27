@@ -178,3 +178,79 @@ MINI_OS_WEAK void mini_os_port_secondary_cpu_init(void)
     (void)mini_os_mpu_init();
 #endif
 }
+
+#if MINI_OS_MEM_TRACE
+/* Capture caller return PCs from current stack for memory leak diagnostics. */
+mini_os_uint32_t mini_os_port_backtrace(mini_os_size_t* frames, mini_os_uint32_t max_frames, mini_os_size_t first_caller)
+{
+    mini_os_uint32_t       count = 0u;
+    mini_os_size_t         sp;
+    mini_os_size_t         stack_hi;
+    const mini_os_uint32_t* p;
+    mini_os_uint32_t       scanned = 0u;
+    mini_os_size_t         prev = first_caller;
+
+    if (frames == MINI_OS_NULL || max_frames == 0u)
+        return 0u;
+    frames[0] = first_caller;
+    count = 1u;
+    if (max_frames == 1u || first_caller == 0u)
+        return count;
+
+    sp = mini_os_port_sp_get();
+    stack_hi = (sp + 256u);
+    {
+        mini_os_size_t page_end = (sp & ~(mini_os_size_t)0x3FFu) + 1024u;
+
+        if (stack_hi > page_end)
+            stack_hi = page_end;
+    }
+    if (mini_os_port_in_isr() == MINI_OS_FALSE)
+    {
+        mini_os_thread_t* cur = mini_os_current_thread;
+
+        if (cur != MINI_OS_NULL && cur->stack_addr != MINI_OS_NULL)
+        {
+            mini_os_size_t s_lo = (mini_os_size_t)cur->stack_addr;
+            mini_os_size_t s_hi = s_lo + (mini_os_size_t)cur->stack_size;
+
+            if (sp >= s_lo && sp < s_hi)
+                stack_hi = s_hi;
+        }
+    }
+
+    for (p = (const mini_os_uint32_t*)sp; (mini_os_size_t)p < stack_hi && scanned < 48u && count < max_frames; p++, scanned++)
+    {
+        mini_os_size_t w = (mini_os_size_t)*p;
+
+        if ((w & 1u) == 0u || w == prev)
+            continue;
+#if MINI_OS_MEM_TRACE_FLASH_SIZE > 0u
+        {
+            mini_os_size_t          pc = w & ~(mini_os_size_t)1u;
+            mini_os_size_t          fbase = (mini_os_size_t)MINI_OS_MPU_FLASH_BASE;
+            mini_os_size_t          fend = fbase + (mini_os_size_t)MINI_OS_MEM_TRACE_FLASH_SIZE;
+            const mini_os_uint16_t* hw;
+            mini_os_bool_t          is_call;
+
+            if (pc < fbase + 4u || pc > fend)
+                continue;
+            hw = (const mini_os_uint16_t*)pc;
+            is_call = (((hw[-2] & 0xF800u) == 0xF000u && (hw[-1] & 0xD000u) == 0xD000u) ||
+                       ((hw[-1] & 0xFF80u) == 0x4780u))
+                          ? MINI_OS_TRUE
+                          : MINI_OS_FALSE;
+            if (is_call == MINI_OS_FALSE)
+                continue;
+        }
+#else
+        /* Zero-BusFault mode without explicit flash span: stay inside caller's 64 KiB code window without flash deref. */
+        if (((w ^ first_caller) & ~(mini_os_size_t)0xFFFFu) != 0u || w < 0x100u)
+            continue;
+#endif
+        frames[count++] = w;
+        prev = w;
+    }
+    return count;
+}
+#endif /* MINI_OS_MEM_TRACE */

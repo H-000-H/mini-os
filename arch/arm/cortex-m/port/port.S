@@ -558,6 +558,13 @@ svc_handler:
     bl      mini_os_svc_dispatch
     pop     {r1, pc}                @ Load EXC_RETURN into PC to return from exception
 
+    .global mini_os_port_sp_get
+    .thumb_func
+    .type mini_os_port_sp_get, %function
+mini_os_port_sp_get:
+    mov     r0, sp
+    bx      lr
+
 #if MINI_OS_MPU
 @ MemManage exception handler: isolates unprivileged thread MPU faults without crashing kernel.
     .global memmanage_handler

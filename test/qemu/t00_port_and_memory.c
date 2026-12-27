@@ -321,6 +321,60 @@ static void test_memory_pool(void)
     CHECK("pool deinit", mini_os_memory_deinit(&s_pool) == MINI_OS_OK && mini_os_memory_used(&s_pool) == 0U);
 }
 
+static void test_memory_debug_and_trace(void)
+{
+#if MINI_OS_MEM_DEBUG
+    static uint8_t           s_dbg_buf[4096] __attribute__((aligned(8)));
+    static mini_os_memory_t  s_dbg_pool;
+    mini_os_memory_config_t  cfg = {"dbg", s_dbg_buf, sizeof(s_dbg_buf)};
+    mini_os_mem_check_info_t info;
+    uint8_t*                 p;
+
+    CHECK("debug pool init & check", mini_os_memory_init(&s_dbg_pool, &cfg) == MINI_OS_OK &&
+                                         mini_os_memory_check_ex(&s_dbg_pool, &info) == MINI_OS_OK);
+    p = (uint8_t*)mini_os_memory_alloc(&s_dbg_pool, 37U);
+    CHECK("debug alloc", p != NULL && mini_os_memory_check(&s_dbg_pool) == MINI_OS_OK);
+#if MINI_OS_MEM_DEBUG_TAIL
+    p[37] = 0x5Au;
+    CHECK("debug tail canary catches off-by-one",
+          mini_os_memory_check_ex(&s_dbg_pool, &info) == MINI_OS_ERR_CORRUPT && info.corrupt_addr == p &&
+              mini_os_memory_free(&s_dbg_pool, p) == MINI_OS_ERR_CORRUPT);
+    p[37] = 0xA3u;
+#endif
+    CHECK("debug pool clean free & deinit",
+          mini_os_memory_free(&s_dbg_pool, p) == MINI_OS_OK && mini_os_memory_check(&s_dbg_pool) == MINI_OS_OK &&
+              mini_os_memory_deinit(&s_dbg_pool) == MINI_OS_OK && mini_os_heap_check() == MINI_OS_OK);
+#else
+    CHECK("debug check returns NOTSUPP when disabled",
+          mini_os_heap_check() == MINI_OS_ERR_NOTSUPP && mini_os_memory_check(NULL) == MINI_OS_ERR_NOTSUPP &&
+              mini_os_slab_check(NULL) == MINI_OS_ERR_NOTSUPP);
+#endif
+
+#if MINI_OS_MEM_TRACE
+    {
+        void*                      pt = mini_os_malloc(64U);
+        mini_os_mem_trace_entry_t  en;
+        mini_os_mem_trace_stats_t  st;
+
+        CHECK("trace records malloc owner and callstack",
+              pt != NULL && mini_os_mem_trace_find(pt, &en) == MINI_OS_OK && en.req_size == 64U &&
+                  en.depth >= 1U && en.callers[0] != 0U && en.owner == (mini_os_size_t)mini_os_current_thread &&
+                  mini_os_mem_trace_stats_get(&st) == MINI_OS_OK && st.live_count >= 1U);
+        CHECK("trace dump counts live entry", mini_os_mem_trace_dump(NULL, NULL, NULL) >= 1U);
+        CHECK("trace removes entry on free",
+              mini_os_free(pt) == MINI_OS_OK && mini_os_mem_trace_find(pt, &en) == MINI_OS_ERR_NODEV);
+    }
+#else
+    {
+        mini_os_mem_trace_stats_t st;
+
+        CHECK("trace APIs return NOTSUPP when disabled",
+              mini_os_mem_trace_stats_get(&st) == MINI_OS_ERR_NOTSUPP && mini_os_mem_trace_dump(NULL, NULL, NULL) == 0U &&
+                  mini_os_mem_trace_reset() == MINI_OS_ERR_NOTSUPP);
+    }
+#endif
+}
+
 void t00_port_and_memory(void)
 {
     test_port_cpu_and_svc();
@@ -329,4 +383,5 @@ void t00_port_and_memory(void)
     test_spinlock();
     test_global_heap();
     test_memory_pool();
+    test_memory_debug_and_trace();
 }
